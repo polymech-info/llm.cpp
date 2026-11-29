@@ -8,7 +8,13 @@
 #include "search/library.hpp"
 #include "settings/settings_store.hpp"
 
+#if defined(__ANDROID__)
+#include "pm/node/library_search.hpp"
+#endif
+
 #include <cctype>
+#include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -33,6 +39,47 @@ bool same_device(const std::string& want, const std::string& device, const std::
     return needle == library_lower(device) || needle == library_lower(role);
 }
 
+nlohmann::json scan_local_library(const nlohmann::json& body, std::string& err)
+{
+    media::search::LibraryQuery query;
+    if (body.contains("query") && body["query"].is_string())
+        query.text = body["query"].get<std::string>();
+    const std::string kind_text = body.value("kind", std::string{"any"});
+    if (!media::search::library_kind_from(kind_text, query.kind)) {
+        err = "kind must be recording, reading, picture, video, or any";
+        return {{"ok", false}, {"error", err}};
+    }
+    query.day = body.value("day", std::string{});
+    query.day_from = body.value("from", std::string{});
+    query.day_to = body.value("to", std::string{});
+    query.include_untranscribed = body.value("include_untranscribed", true);
+    query.limit = body.value("limit", 20);
+    if (query.limit > 50)
+        query.limit = 50;
+    query.transcribe = false;
+    media::search::LibraryRoot here;
+    here.path = media::settings::get_config_dir();
+    here.device = "local";
+#if defined(__ANDROID__)
+    here.role = "phone";
+#else
+    here.role = "desktop";
+#endif
+    const media::search::LibraryResult found = media::search::search_library(query, {std::move(here)});
+    if (!found.ok) {
+        err = found.error.empty() ? "library search failed" : found.error;
+        return {{"ok", false}, {"error", err}};
+    }
+    return media::search::library_result_json(found);
+}
+
+#if defined(__ANDROID__)
+struct InstallLibraryScan {
+    InstallLibraryScan() { pm::node::set_library_scan(&scan_local_library); }
+};
+const InstallLibraryScan g_install_library_scan{};
+#endif
+
 std::string arg_string(const nlohmann::json& args, const char* key, std::string fallback = {})
 {
     if (!args.is_object() || !args.contains(key) || !args[key].is_string())
@@ -41,6 +88,31 @@ std::string arg_string(const nlohmann::json& args, const char* key, std::string 
 }
 
 } // namespace
+
+std::string calendar_day(int day_offset)
+{
+    std::time_t now = std::time(nullptr);
+    std::tm local{};
+#if defined(_WIN32)
+    localtime_s(&local, &now);
+#else
+    localtime_r(&now, &local);
+#endif
+    local.tm_mday += day_offset;
+    std::mktime(&local);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d", local.tm_year + 1900, local.tm_mon + 1, local.tm_mday);
+    return buf;
+}
+
+std::string absolute_day(const std::string& day)
+{
+    if (day == "today")
+        return calendar_day(0);
+    if (day == "yesterday")
+        return calendar_day(-1);
+    return day;
+}
 
 ExecuteResult do_library_search(const nlohmann::json& args)
 {
@@ -70,6 +142,9 @@ ExecuteResult do_library_search(const nlohmann::json& args)
         media::cli::yield_to_interrupt();
         return media::cli::cancel_requested();
     };
+    query.day = absolute_day(query.day);
+    query.day_from = absolute_day(query.day_from);
+    query.day_to = absolute_day(query.day_to);
 
     std::string where = library_lower(arg_string(args, "where", "here"));
     if (where == "local")
@@ -138,6 +213,45 @@ ExecuteResult do_library_search(const nlohmann::json& args)
         return fatal(found.error.empty() ? "library_search: failed" : found.error);
     nlohmann::json payload = media::search::library_result_json(found);
     payload["tool"] = "library_search";
+    nlohmann::json sources = nlohmann::json::array();
+    const int local_matched = payload.contains("hits") && payload["hits"].is_array()
+                                  ? static_cast<int>(payload["hits"].size())
+                                  : 0;
+    bool complete = true;
+    sources.push_back({{"device", "local"},
+                       {"status", found.ok ? "ok" : "error"},
+                       {"matched", local_matched}});
+#if !defined(__ANDROID__)
+    if (where != "here") {
+        const nlohmann::json remote_body = {
+            {"query", query.text},
+            {"kind", kind_text},
+            {"day", query.day},
+            {"from", query.day_from},
+            {"to", query.day_to},
+            {"include_untranscribed", query.include_untranscribed},
+            {"limit", query.limit},
+        };
+        const std::string mesh = media::search::host::library_mesh(remote_body.dump());
+        const nlohmann::json doc = nlohmann::json::parse(mesh.empty() ? "{}" : mesh, nullptr, false);
+        if (doc.is_object()) {
+            if (doc.contains("hits") && doc["hits"].is_array()) {
+                for (const auto& hit : doc["hits"]) {
+                    if (hit.is_object())
+                        payload["hits"].push_back(hit);
+                }
+            }
+            if (doc.contains("sources") && doc["sources"].is_array()) {
+                for (const auto& source : doc["sources"])
+                    sources.push_back(source);
+            }
+            if (doc.contains("complete") && doc["complete"].is_boolean() && !doc["complete"].get<bool>())
+                complete = false;
+        }
+    }
+#endif
+    payload["sources"] = std::move(sources);
+    payload["complete"] = complete;
     if (!peer_note.empty() && !payload.contains("note"))
         payload["note"] = peer_note;
     else if (!peer_note.empty())
