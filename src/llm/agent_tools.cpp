@@ -33,6 +33,11 @@ static constexpr AgentToolInfo k_registry[] = {
       "Grep or filename search (use indexer=rg + regex for headings).",
       AgentToolGroup::File },
 
+    // Shares AgentTool::FileSearch: the tool bitmask is full.
+    { AgentTool::FileSearch,        "library_search",
+      "Search recordings, readings, and pictures or videos from a day.",
+      AgentToolGroup::File },
+
     { AgentTool::SearchIndex,       "search_index",
       "Index a file or folder for later search_query. Returns a heading outline, not file bodies.",
       AgentToolGroup::File },

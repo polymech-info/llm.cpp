@@ -5,7 +5,9 @@
 #include "llm/tools/fs/FsTools.hpp"
 
 #include "core/cli_cancel.hpp"
+#include "llm/agent_memory.hpp"
 #include "search/search_facade.hpp"
+#include "settings/settings_store.hpp"
 #include "tasks/search_index_cleanup.hpp"
 
 #include <algorithm>
@@ -14,6 +16,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -171,27 +174,149 @@ std::string norm_path(const fs::path& path)
 std::mutex g_indexed_mu;
 std::unordered_map<std::string, std::string> g_indexed_paths;
 std::mutex g_budget_mu;
-std::unordered_map<std::string, int> g_query_used;
-std::unordered_map<std::string, int> g_detail_used;
+struct BudgetUse {
+    int queries = 0;
+    int details = 0;
+};
+std::unordered_map<std::string, BudgetUse> g_budget;
+std::mutex g_index_mu;
+std::unordered_map<std::string, std::shared_ptr<std::mutex>> g_index_locks;
 
-constexpr int k_query_budget = 1;
-constexpr int k_detail_budget = 2;
+constexpr int k_query_budget = 3;
+constexpr int k_detail_budget = 4;
 
-bool take_budget(std::unordered_map<std::string, int>& used, const std::string& id, int limit)
+std::string budget_key(const std::string& index)
+{
+    std::string task = media::llm::agent::get_current_task_id();
+    if (task.empty())
+        task = "-";
+    return task + "\n" + index;
+}
+
+int budget_left(int used, int limit)
+{
+    return used >= limit ? 0 : limit - used;
+}
+
+bool take_budget(bool detail, const std::string& index, int& queries_left, int& details_left)
 {
     std::lock_guard<std::mutex> lock(g_budget_mu);
-    int& n = used[id];
-    if (n >= limit)
+    BudgetUse& use = g_budget[budget_key(index)];
+    if (detail) {
+        if (use.details >= k_detail_budget)
+            return false;
+        ++use.details;
+    } else if (use.queries >= k_query_budget) {
         return false;
-    ++n;
+    } else {
+        ++use.queries;
+    }
+    queries_left = budget_left(use.queries, k_query_budget);
+    details_left = budget_left(use.details, k_detail_budget);
     return true;
+}
+
+void refund_budget(bool detail, const std::string& index)
+{
+    std::lock_guard<std::mutex> lock(g_budget_mu);
+    const auto it = g_budget.find(budget_key(index));
+    if (it == g_budget.end())
+        return;
+    int& n = detail ? it->second.details : it->second.queries;
+    if (n > 0)
+        --n;
 }
 
 void reset_budget(const std::string& id)
 {
     std::lock_guard<std::mutex> lock(g_budget_mu);
-    g_query_used.erase(id);
-    g_detail_used.erase(id);
+    const std::string suffix = "\n" + id;
+    for (auto it = g_budget.begin(); it != g_budget.end();) {
+        const std::string& key = it->first;
+        if (key.size() >= suffix.size()
+            && key.compare(key.size() - suffix.size(), suffix.size(), suffix) == 0)
+            it = g_budget.erase(it);
+        else
+            ++it;
+    }
+}
+
+std::shared_ptr<std::mutex> index_mutex(const std::string& id)
+{
+    std::lock_guard<std::mutex> lock(g_index_mu);
+    std::shared_ptr<std::mutex>& slot = g_index_locks[id];
+    if (!slot)
+        slot = std::make_shared<std::mutex>();
+    return slot;
+}
+
+struct IndexLease {
+    fs::path busy;
+    std::unique_lock<std::mutex> lock;
+
+    explicit IndexLease(const std::string& id)
+        : busy(pm::tasks::agent_search_index_root() / id / "busy")
+        , lock(*index_mutex(id))
+    {
+        std::error_code ec;
+        fs::create_directories(busy.parent_path(), ec);
+        std::ofstream out(busy, std::ios::trunc);
+        if (out)
+            out << "1\n";
+    }
+
+    ~IndexLease()
+    {
+        std::error_code ec;
+        fs::remove(busy, ec);
+    }
+
+    IndexLease(const IndexLease&) = delete;
+    IndexLease& operator=(const IndexLease&) = delete;
+};
+
+std::string index_identity(const std::vector<std::string>& inputs)
+{
+    std::string joined = "search-index-v1\n";
+    for (const std::string& path : inputs) {
+        joined += std::to_string(path.size());
+        joined.push_back(':');
+        joined += path;
+        joined.push_back(';');
+    }
+    return fnv_hex(joined);
+}
+
+std::size_t utf8_limit(const std::string& text, std::size_t max_bytes)
+{
+    if (text.size() <= max_bytes)
+        return text.size();
+    std::size_t end = max_bytes;
+    while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80)
+        --end;
+    return end;
+}
+
+std::string json_text(const nlohmann::json& obj, const char* key)
+{
+    if (!obj.is_object() || !obj.contains(key) || !obj[key].is_string())
+        return {};
+    try {
+        return obj[key].get<std::string>();
+    } catch (...) {
+        return {};
+    }
+}
+
+std::uint64_t json_u64(const nlohmann::json& obj, const char* key)
+{
+    if (!obj.is_object() || !obj.contains(key) || !obj[key].is_number())
+        return 0;
+    try {
+        return obj[key].get<std::uint64_t>();
+    } catch (...) {
+        return 0;
+    }
 }
 
 void remember_indexed(const std::string& id, const nlohmann::json& outline)
@@ -261,29 +386,32 @@ std::string indexed_read_block(const std::string& abs_path)
     const auto it = g_indexed_paths.find(norm_path(media::path::path_from_utf8(abs_path)));
     if (it == g_indexed_paths.end())
         return {};
+    std::error_code ec;
+    if (!fs::is_directory(store_dir(it->second), ec) || ec) {
+        g_indexed_paths.erase(it);
+        return {};
+    }
     return "file_read: this file is in search index " + it->second
         + ". Call search_query, then search_detail(doc_id) for one passage.";
 }
 
 std::string converted_part_read_block(const std::string& abs_path)
 {
-    const fs::path p(abs_path);
-    const std::string name = media::path::path_to_utf8(p.filename());
+    const fs::path p = media::path::path_from_utf8(abs_path);
+    std::string name = media::strutil::lower_ascii(media::path::path_to_utf8(p.filename()));
     const auto dot = name.rfind('.');
-    if (dot == std::string::npos || dot < 3)
-        return {};
-    std::string ext = name.substr(dot);
-    ext = media::strutil::lower_ascii(std::move(ext));
-    if (ext != ".md")
+    if (dot == std::string::npos || name.compare(dot, std::string::npos, ".md") != 0 || dot < 3)
         return {};
     std::size_t i = dot;
     while (i > 0 && std::isdigit(static_cast<unsigned char>(name[i - 1])))
         --i;
     if (i == dot || i == 0 || name[i - 1] != '_')
         return {};
-    std::string parent = media::path::path_to_utf8(p.parent_path().filename());
-    parent = media::strutil::lower_ascii(std::move(parent));
-    if (parent.size() < 4 || parent.compare(parent.size() - 3, 3, "_md") != 0)
+    const std::string stem = name.substr(0, i - 1);
+    if (stem.empty())
+        return {};
+    const std::string parent = media::strutil::lower_ascii(media::path::path_to_utf8(p.parent_path().filename()));
+    if (parent != stem + "_md")
         return {};
     return "file_read: this is one part of a converted document. Call search_index on \""
         + media::path::path_to_generic_utf8(p.parent_path())
@@ -300,12 +428,8 @@ ExecuteResult do_search_index(const nlohmann::json& args)
     if (cancelled())
         return fatal("search_index: cancelled");
 
-    std::string joined;
-    for (const std::string& p : inputs) {
-        joined += p;
-        joined.push_back('\n');
-    }
-    const std::string id = fnv_hex(joined);
+    const std::string id = index_identity(inputs);
+    const IndexLease lease(id);
 
     media::search::Request req;
     req.inputs = inputs;
@@ -339,7 +463,9 @@ ExecuteResult do_search_index(const nlohmann::json& args)
         {"doc_count", stats.value("doc_count", 0)},
         {"skipped_files", stats.value("skipped_files", 0)},
         {"outline", std::move(outline)},
-        {"next", "Call search_query once, then write_file the summary from the outline and the hits. Do not file_read the indexed files."},
+        {"remaining_queries", k_query_budget},
+        {"remaining_details", k_detail_budget},
+        {"next", "Call search_query to find passages. remaining_queries and remaining_details count this run."},
     };
     return simple_ok(std::move(payload));
 }
@@ -361,10 +487,13 @@ ExecuteResult do_search_query(const nlohmann::json& args)
         limit = 1;
     if (limit > k_query_max)
         limit = k_query_max;
-    if (!take_budget(g_query_used, id, k_query_budget))
-        return fatal("search_query: this index was already searched. Call write_file with the summary. Do not search again.");
     if (cancelled())
         return fatal("search_query: cancelled");
+    int queries_left = 0;
+    int details_left = 0;
+    if (!take_budget(false, id, queries_left, details_left))
+        return fatal("search_query: this run has used its queries for this index.");
+    const IndexLease lease(id);
 
     media::search::Request req;
     req.query = *query;
@@ -379,8 +508,10 @@ ExecuteResult do_search_query(const nlohmann::json& args)
     req.cancel_requested = [] { return cancelled(); };
 
     const media::search::Result found = media::search::unified_search(req);
-    if (!found.ok)
+    if (!found.ok) {
+        refund_budget(false, id);
         return fatal(found.error.empty() ? "search_query: failed" : found.error);
+    }
 
     nlohmann::json hits = nlohmann::json::array();
     for (const media::search::Hit& hit : found.hits)
@@ -390,8 +521,9 @@ ExecuteResult do_search_query(const nlohmann::json& args)
         {"index", id},
         {"query", *query},
         {"hits", std::move(hits)},
-        {"next", "Write the markdown now with write_file, using these hits and the search_index outline. "
-                  "search_detail at most once. Do not call search_query again."},
+        {"remaining_queries", queries_left},
+        {"remaining_details", details_left},
+        {"next", "Use search_detail for one passage, or search_query again while remaining_queries is above zero."},
     });
 }
 
@@ -404,39 +536,59 @@ ExecuteResult do_search_detail(const nlohmann::json& args)
     const std::string id = require_index_id(args, &error);
     if (id.empty())
         return fatal(error.empty() ? "search_detail: index is required" : error);
-    if (!take_budget(g_detail_used, id, k_detail_budget))
-        return fatal("search_detail: passage budget used. Call write_file with the summary. Do not search again.");
+    if (cancelled())
+        return fatal("search_detail: cancelled");
+    int queries_left = 0;
+    int details_left = 0;
+    if (!take_budget(true, id, queries_left, details_left))
+        return fatal("search_detail: this run has used its passages for this index.");
+    const IndexLease lease(id);
 
-    std::ifstream in(store_dir(id) / "docs.jsonl");
-    if (!in)
+    const fs::path docs = store_dir(id) / "docs.jsonl";
+    std::ifstream in(docs, std::ios::binary);
+    if (!in) {
+        refund_budget(true, id);
         return fatal("search_detail: index has no documents");
+    }
     std::string line;
-    while (std::getline(in, line)) {
+    while (in) {
+        if (cancelled()) {
+            refund_budget(true, id);
+            return fatal("search_detail: cancelled");
+        }
+        const std::streamoff at = in.tellg();
+        if (!std::getline(in, line))
+            break;
         if (line.empty())
             continue;
         try {
             const nlohmann::json doc = nlohmann::json::parse(line);
-            if (doc.value("id", std::uint64_t{0}) != doc_id)
+            if (json_u64(doc, "id") != doc_id)
                 continue;
-            std::string text = doc.value("chunk", std::string{});
+            (void)at;
+            std::string text = json_text(doc, "chunk");
             bool truncated = false;
-            if (text.size() > k_detail_max_bytes) {
-                text.resize(k_detail_max_bytes);
+            const std::size_t keep = utf8_limit(text, k_detail_max_bytes);
+            if (keep < text.size()) {
+                text.resize(keep);
                 truncated = true;
             }
             return simple_ok({
                 {"tool", "search_detail"},
                 {"index", id},
                 {"doc_id", doc_id},
-                {"path", doc.value("path", std::string{})},
-                {"title", doc.value("title", std::string{})},
+                {"path", json_text(doc, "path")},
+                {"title", json_text(doc, "title")},
                 {"text", std::move(text)},
                 {"truncated", truncated},
-                {"next", "Write the markdown now with write_file. Do not call search_query or search_detail again."},
+                {"remaining_queries", queries_left},
+                {"remaining_details", details_left},
+                {"next", "The passage is in text. Search again only while remaining_queries or remaining_details is above zero."},
             });
         } catch (...) {
         }
     }
+    refund_budget(true, id);
     return fatal("search_detail: doc_id " + std::to_string(doc_id) + " was not found");
 }
 
@@ -501,5 +653,6 @@ ToolDef make_search_detail()
             {"required", nlohmann::json::array({"doc_id"})},
         }};
 }
+
 
 } // namespace media::llm::path::detail

@@ -2259,7 +2259,7 @@ function suiteSearch(rep, assert, ctx) {
   const second = runAgentRound({
     ...ctx,
     sessionId,
-    prompt: 'a second search_query is refused',
+    prompt: 'a second search_query in the same run is allowed',
     extraArgs: SEARCH_TOOLS,
     timeout: 120_000,
     script: [
@@ -2268,13 +2268,14 @@ function suiteSearch(rep, assert, ctx) {
       { text: 'done' },
     ],
     roundKey: 'search-r06',
-    roundMeta: { suite: 'search', index: 6, name: 'second search_query is refused' },
+    roundMeta: { suite: 'search', index: 6, name: 'second search_query in the same run is allowed' },
   });
   const secondPays = toolPayloads(second.bundlePath, 'search_query');
-  rep.step('second query refused', second.ms, secondPays[1]?.error || '');
+  rep.step('second query allowed', second.ms, secondPays[1]?.error || '');
   assert(secondPays[0]?.ok === true, `search: first query in a pass ok (${secondPays[0]?.error || 'no result'})`);
-  assert(secondPays[1]?.ok !== true && /write_file/.test(String(secondPays[1]?.error || '')),
-    `search: second query points at write_file (got ${secondPays[1]?.error})`);
+  assert(secondPays[1]?.ok === true, `search: second query in the same run ok (${secondPays[1]?.error || 'no result'})`);
+  assert(Number.isInteger(secondPays[1]?.result?.remaining_queries),
+    'search: query reports the remaining budget');
   rep.endSuite();
 }
 

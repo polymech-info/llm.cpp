@@ -284,7 +284,7 @@ Today: `tools[]` is ignored (compat). When this surface is productized, **reject
 | GET | `/v1/vfs/list` | Query `mount`, `path`. Lists one shared bookmark |
 | GET | `/v1/vfs/stat` | Query `mount`, `path` |
 | GET | `/v1/vfs/read` | Query `mount` + `path`, or `file` (absolute). Raw bytes. `file` only when that path is inside a shared bookmark |
-| PUT | `/v1/vfs/write` | Query `mount`, `path`. Raw body, 8MB cap |
+| PUT | `/v1/vfs/write` | Query `mount`, `path`. Raw body streamed (Content-Length, max 8 GiB) |
 | POST | `/v1/vfs/mkdir` | Body `{ mount, path }` |
 | POST | `/v1/vfs/delete` | Body `{ mount, path, recursive? }` |
 | GET | `/v1/video/status` | Remote viewer. Idle until `POST /v1/video/start`. See below |

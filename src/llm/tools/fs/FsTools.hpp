@@ -39,6 +39,7 @@ ExecuteResult do_file_search(const nlohmann::json& args);
 ExecuteResult do_search_index(const nlohmann::json& args);
 ExecuteResult do_search_query(const nlohmann::json& args);
 ExecuteResult do_search_detail(const nlohmann::json& args);
+ExecuteResult do_library_search(const nlohmann::json& args);
 /// Non-empty when path was just indexed and file_read must send the model to search_query.
 std::string indexed_read_block(const std::string& abs_path);
 /// Non-empty for a pdf-to-md part (`<stem>_N.md` inside a `*_md` folder).
@@ -60,6 +61,7 @@ ToolDef make_file_search();
 ToolDef make_search_index();
 ToolDef make_search_query();
 ToolDef make_search_detail();
+ToolDef make_library_search();
 ToolDef make_write_file();
 ToolDef make_file_compose();
 ToolDef make_file_str_replace();

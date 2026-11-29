@@ -1042,6 +1042,12 @@ void append_agent_tooling_and_context(std::ostringstream& s,
              "unless the task is a genuine full rewrite.\n";
         if (has("file_search"))
             s << "  - Locate a passage with **file_search** before reading a large file.\n";
+        if (has("library_search"))
+            s << "  - Saved recordings, readings, and pictures or videos from a day use **library_search**. "
+                 "where=here is this device. where=peers is a paired library this host can read. "
+                 "where=all is both. A hit with has_text false has no transcript; do not invent one. "
+                 "transcribe=true does not create one. "
+                 "When you name a recording or a reading, keep its path so the chat can open it.\n";
         if (has("search_index") && has("search_query"))
             s << "  - A converted document is **search_index** on that folder, then **search_query**"
               << (has("search_detail") ? ", then **search_detail** for one passage" : "")
@@ -1051,10 +1057,10 @@ void append_agent_tooling_and_context(std::ostringstream& s,
     }
     if (has("search_index") && has("search_query")) {
         s << "  - After download or pdf-to-md, call **search_index** on the output folder, "
-             "then **search_query** once.";
+             "then **search_query**.";
         if (has("search_detail"))
-            s << " **search_detail** at most once.";
-        s << " Do not keep searching.\n"
+            s << " **search_detail** opens one passage.";
+        s << " Stop when remaining_queries or remaining_details is zero.\n"
              "  - A session item with role=search_index is an index from an earlier turn. "
              "Follow up with **search_query** using its index id.\n";
     }

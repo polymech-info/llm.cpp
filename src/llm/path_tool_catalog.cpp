@@ -336,6 +336,7 @@ std::vector<ToolDef> tool_catalog() {
         make_file_glob(),
         make_file_read(),
         make_file_search(),
+        make_library_search(),
         make_search_index(),
         make_search_query(),
         make_search_detail(),

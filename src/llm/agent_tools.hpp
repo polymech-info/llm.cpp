@@ -22,7 +22,7 @@
 namespace pm::llm {
 
 enum class AgentToolGroup : uint8_t {
-    File,       // list_images, file_glob, file_read, file_search, search_index, search_query, search_detail
+    File,       // list_images, file_glob, file_read, file_search, library_search, search_index, search_query, search_detail
     Image,      // image_resize, image_crop, image_transform, image_create, create_video,
                 //   image_understand, image_from_camera
     Utility,    // write_file, file_compose, file_str_replace, file_delete, speak

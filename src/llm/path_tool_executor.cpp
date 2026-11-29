@@ -285,6 +285,7 @@ ExecuteResult execute_impl(const std::string& name_in, const nlohmann::json& arg
         if (name == "search_index")    return log_done(do_search_index(arguments));
         if (name == "search_query")    return log_done(do_search_query(arguments));
         if (name == "search_detail")   return log_done(do_search_detail(arguments));
+        if (name == "library_search")  return log_done(do_library_search(arguments));
         if (name == "write_file")      return log_done(do_write_file(arguments));
         if (name == "file_compose")    return log_done(do_file_compose(arguments));
         if (name == "download_url")    return log_done(do_download_url(arguments));
