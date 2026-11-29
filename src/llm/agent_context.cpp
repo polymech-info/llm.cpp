@@ -230,6 +230,9 @@ void append_one_session_item(std::ostringstream& s, const std::string& id, const
     const std::string path = locator_field(json_sv(path_src, "path"), 4096);
     if (!path.empty())
         s << " path=" << path;
+    const std::string device = locator_field(json_sv(path_src, "device"), 80);
+    if (!device.empty())
+        s << " device=" << device;
     if (has_loc) {
         const auto& loc = item["locator"];
         const std::string index = locator_field(json_sv(loc, "index"), 80);
@@ -247,6 +250,9 @@ void append_one_session_item(std::ostringstream& s, const std::string& id, const
         const auto& m = item["metadata"];
         if (m.contains("count") && m["count"].is_number())
             s << " count=" << json_child_int64(m, "count");
+        const std::string cache_path = locator_field(json_sv(m, "cache_path"), 4096);
+        if (!cache_path.empty())
+            s << " cache_path=" << cache_path;
         const std::string pattern = clip_field(json_sv(m, "source_pattern"), 120);
         if (!pattern.empty())
             s << " source_pattern=" << pattern;
@@ -632,6 +638,7 @@ void append_recent_turns(std::ostringstream& s,
                 if (call.contains("payload_available") && call["payload_available"].is_boolean())
                     hint += json_child_bool(call, "payload_available")
                         ? " payload_available=true" : " payload_available=false";
+                std::string shown_key;
                 for (const char* key : {"query", "command", "path", "output_files", "input_files"}) {
                     if (!call.contains(key))
                         continue;
@@ -639,7 +646,13 @@ void append_recent_turns(std::ostringstream& s,
                     if (literal.empty())
                         continue;
                     hint += std::string(" ") + key + "=" + literal;
+                    shown_key = key;
                     break;
+                }
+                if (shown_key != "device" && call.contains("device")) {
+                    const std::string device = format_stored_literal(call["device"]);
+                    if (!device.empty())
+                        hint += " device=" + device;
                 }
                 hint += "\n";
                 if (hint.size() > 180)
@@ -1042,12 +1055,17 @@ void append_agent_tooling_and_context(std::ostringstream& s,
              "unless the task is a genuine full rewrite.\n";
         if (has("file_search"))
             s << "  - Locate a passage with **file_search** before reading a large file.\n";
-        if (has("library_search"))
+        if (has("library_search")) {
             s << "  - Saved recordings, readings, and pictures or videos from a day use **library_search**. "
                  "where=here is this device. where=peers is a paired library this host can read. "
                  "where=all is both. A hit with has_text false has no transcript; do not invent one. "
                  "transcribe=true does not create one. "
                  "When you name a recording or a reading, keep its path so the chat can open it.\n";
+            if (turn.connection_context.find("phone-local/cloud") != std::string::npos)
+                s << "  - This connection is phone-local/cloud. Search a paired device's library with "
+                     "**library_search** (`where=peers` or `where=all`). Call it. Do not tell the user "
+                     "to switch to the desktop connection.\n";
+        }
         if (has("search_index") && has("search_query"))
             s << "  - A converted document is **search_index** on that folder, then **search_query**"
               << (has("search_detail") ? ", then **search_detail** for one passage" : "")

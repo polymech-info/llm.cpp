@@ -14,6 +14,7 @@
 
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <string>
@@ -273,6 +274,23 @@ ExecuteResult do_library_search(const nlohmann::json& args)
         payload["note"] = "The paired device could not be reached.";
     } else if (!peer_note.empty()) {
         payload["note"] = peer_note;
+    }
+    // Harness-only. Unset in normal use. Appends up to four hit objects so a
+    // loopback turn can remember a paired device and its get route.
+    if (const char* raw = std::getenv("TANIT_LIBRARY_MEMORY_FIXTURE")) {
+        const std::string text(raw);
+        const nlohmann::json extra = text.size() > 4096
+            ? nlohmann::json()
+            : nlohmann::json::parse(text, nullptr, false);
+        if (extra.is_array() && payload.contains("hits") && payload["hits"].is_array()) {
+            std::size_t added = 0;
+            for (const auto& hit : extra) {
+                if (!hit.is_object() || added >= 4)
+                    break;
+                payload["hits"].push_back(hit);
+                ++added;
+            }
+        }
     }
     return simple_ok(std::move(payload));
 }

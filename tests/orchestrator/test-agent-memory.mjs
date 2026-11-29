@@ -997,6 +997,115 @@ function suiteMemoryArtifacts(rep, assert, ctx) {
   assert(!/## Session Items[\s\S]*kind=self_check/i.test(sys3),
     'artifacts r3: self-check bookkeeping does not consume recent-item prompt budget');
 
+  const searchSession = `${ctx.runId}-search-memory`;
+  const plateDir = join(ctx.configDir, 'created', 'camera');
+  mkdirSync(plateDir, { recursive: true });
+  writeFileSync(join(plateDir, 'fluxmemoryplate.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+  const noteFile = join(ctx.cwd, 'fluxmemorynote.txt');
+  writeFileSync(noteFile, 'fluxmemorynote is the search token\n', 'utf8');
+  const peerGet = '/v1/search/artifacts/a30cf1d66531800ba/media';
+  const peerDevice = 'e04baf62709e9a55';
+  const rLib = runAgentRound({
+    ...ctx,
+    sessionId: searchSession,
+    prompt: 'Find fluxmemoryplate and the paired picture.',
+    env: {
+      ...(ctx.env || process.env),
+      TANIT_LIBRARY_MEMORY_FIXTURE: JSON.stringify([
+        {
+          id: 'a30cf1d66531800ba',
+          device: peerDevice,
+          title: 'flux-peer-plate',
+          kind: 'picture',
+          access: { media: true, text: false, via: 'library' },
+          path: `C:/library-cache/${peerDevice}/a30cf1d66531800ba.jpg`,
+        },
+        {
+          id: 'a0000000000000001',
+          device: peerDevice,
+          title: 'flux-hidden',
+          kind: 'picture',
+          access: { media: false, text: false, via: 'none' },
+        },
+      ]),
+    },
+    script: [
+      {
+        tool_calls: [{
+          id: 'tc_lib1',
+          name: 'library_search',
+          arguments: { query: 'fluxmemoryplate', kind: 'picture', where: 'here' },
+        }],
+      },
+      { text: 'Found the pictures.' },
+    ],
+    roundKey: 'artifacts-lib',
+    roundMeta: { suite: 'memory-artifacts', index: 4, name: 'library_search memory' },
+  });
+  assert(rLib.status === 0 && rLib.json?.ok === true, 'artifacts library: ok');
+  const libItems = memoryUpdatesFromBundle(rLib.bundlePath).flatMap((u) => {
+    const items = u?.patch?.items;
+    return items && typeof items === 'object' ? Object.values(items) : [];
+  });
+  const localHit = libItems.find((it) => String(it?.locator?.path || '').includes('fluxmemoryplate.jpg'));
+  assert(localHit, 'artifacts library: this device keeps the file path');
+  const peerHit = libItems.find((it) => it?.locator?.path === peerGet && it?.locator?.device === peerDevice);
+  assert(peerHit, 'artifacts library: paired hit keeps device and get path');
+  assert(String(peerHit?.metadata?.cache_path || '').includes('library-cache'),
+    'artifacts library: downloaded copy is cache_path');
+  assert(!libItems.some((it) => String(it?.locator?.path || '').includes('a0000000000000001')),
+    'artifacts library: a metadata hit has no pull route');
+  assert(!libItems.some((it) => String(it?.locator?.path || '') === '<aggregate>'),
+    'artifacts library: aggregate envelope is not a file');
+  const libCall = libItems.flatMap((it) => it?.metadata?.tool_calls || [])
+    .find((call) => call?.name === 'library_search');
+  assert(libCall?.path === peerGet && libCall?.device === peerDevice,
+    'artifacts library: recent call shows the get path and device');
+
+  const rFs = runAgentRound({
+    ...ctx,
+    sessionId: searchSession,
+    prompt: 'Search fluxmemorynote.',
+    script: [
+      {
+        tool_calls: [{
+          id: 'tc_fs1',
+          name: 'file_search',
+          arguments: { query: 'fluxmemorynote', path: noteFile, head_limit: 5 },
+        }],
+      },
+      { text: 'Found the note.' },
+    ],
+    roundKey: 'artifacts-fs',
+    roundMeta: { suite: 'memory-artifacts', index: 5, name: 'file_search memory' },
+  });
+  assert(rFs.status === 0 && rFs.json?.ok === true, 'artifacts file_search: ok');
+  const fsItems = memoryUpdatesFromBundle(rFs.bundlePath).flatMap((u) => {
+    const items = u?.patch?.items;
+    return items && typeof items === 'object' ? Object.values(items) : [];
+  });
+  assert(fsItems.some((it) => String(it?.locator?.path || '').includes('fluxmemorynote.txt')),
+    'artifacts file_search: hit path is a session item');
+  assert(!fsItems.some((it) => String(it?.locator?.path || '') === '<aggregate>'),
+    'artifacts file_search: aggregate envelope is not a file');
+
+  const rRecall = runAgentRound({
+    ...ctx,
+    sessionId: searchSession,
+    prompt: 'Where is the paired picture?',
+    script: [{ text: 'The paired picture is still available.' }],
+    roundKey: 'artifacts-recall',
+    roundMeta: { suite: 'memory-artifacts', index: 6, name: 'search recall' },
+  });
+  assert(rRecall.status === 0 && rRecall.json?.ok === true, 'artifacts recall: ok');
+  const sysRecall = systemPromptFromBundle(rRecall.bundlePath);
+  assert(sysRecall.includes(peerGet) && sysRecall.includes(`device=${peerDevice}`),
+    'artifacts recall: session items show the get path and paired device');
+  assert(sysRecall.includes('fluxmemoryplate.jpg'),
+    'artifacts recall: session items keep this device file');
+  assert(!sysRecall.includes('a0000000000000001'),
+    'artifacts recall: metadata hit is not injected');
+
   rep.endSuite();
 }
 

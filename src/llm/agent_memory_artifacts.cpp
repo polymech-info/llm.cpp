@@ -625,6 +625,174 @@ nlohmann::json search_index_session_item(const nlohmann::json& args,
     };
 }
 
+/// A paired-device id is the label a later pull uses. "local" is this device.
+bool locator_device(const std::string& device)
+{
+    if (device.empty() || device == "local" || device.size() > 80)
+        return false;
+    for (unsigned char c : device) {
+        if (c < 0x20 || c == '/' || c == '\\' || c == ' ')
+            return false;
+    }
+    return true;
+}
+
+bool artifact_token(const std::string& id)
+{
+    if (id.size() < 2 || id.size() > 80)
+        return false;
+    for (unsigned char c : id)
+        if (!std::isalnum(c))
+            return false;
+    return true;
+}
+
+struct SearchHitMemory {
+    std::string path;
+    std::string device;
+    std::string cache;
+    std::string title;
+    std::string kind;
+    std::string via;
+    std::string artifact;
+};
+
+/// Remote hits keep the artifact GET route plus the paired device. That route
+/// is what a later pull uses. The phone cache file is only a local copy.
+/// This device keeps the filesystem path. `<aggregate>` is the file_search
+/// envelope, not a file.
+std::string search_retrieval_path(const nlohmann::json& hit, std::string& device)
+{
+    device.clear();
+    const std::string raw_device = hit.value("device", std::string{});
+    if (locator_device(raw_device))
+        device = raw_device;
+    const nlohmann::json access = hit.value("access", nlohmann::json::object());
+    const bool media = access.is_object() && access.value("media", false);
+    const bool text = access.is_object() && access.value("text", false);
+    const std::string id = hit.value("id", std::string{});
+    if (!device.empty() && artifact_token(id) && (media || text))
+        return std::string("/v1/search/artifacts/") + id + (media ? "/media" : "/text");
+    const std::string path = hit.value("path", std::string{});
+    if (path.empty() || path == "<aggregate>" || path.find("://") != std::string::npos)
+        return {};
+    return path;
+}
+
+void push_search_hit(std::vector<SearchHitMemory>& out, const nlohmann::json& hit)
+{
+    if (!hit.is_object() || out.size() >= 8)
+        return;
+    SearchHitMemory row;
+    row.path = search_retrieval_path(hit, row.device);
+    if (row.path.empty())
+        return;
+    for (const auto& prev : out) {
+        if (prev.path == row.path && prev.device == row.device)
+            return;
+    }
+    const std::string file_path = hit.value("path", std::string{});
+    if (!file_path.empty() && file_path != row.path && file_path != "<aggregate>"
+            && file_path.find("://") == std::string::npos)
+        row.cache = file_path;
+    row.title = hit.value("title", std::string{});
+    const std::string kind = hit.value("kind", std::string{});
+    if (kind == "picture" || kind == "video" || kind == "recording" || kind == "reading")
+        row.kind = kind;
+    const std::string id = hit.value("id", std::string{});
+    if (artifact_token(id))
+        row.artifact = id;
+    const nlohmann::json access = hit.value("access", nlohmann::json::object());
+    if (access.is_object()) {
+        const std::string via = access.value("via", std::string{});
+        if (via == "vfs" || via == "library" || via == "none")
+            row.via = via;
+    }
+    out.push_back(std::move(row));
+}
+
+void collect_search_hits(const nlohmann::json& env, std::vector<SearchHitMemory>& out)
+{
+    if (!env.is_object() || !env.value("ok", false) || out.size() >= 8)
+        return;
+    if (env.contains("hits") && env["hits"].is_array()) {
+        for (const auto& hit : env["hits"])
+            push_search_hit(out, hit);
+    }
+    if (!env.contains("results") || !env["results"].is_array())
+        return;
+    for (const auto& result : env["results"]) {
+        if (!result.is_object() || !result.contains("result") || !result["result"].is_object())
+            continue;
+        const auto& inner = result["result"];
+        if (inner.contains("hits") && inner["hits"].is_array()) {
+            for (const auto& hit : inner["hits"])
+                push_search_hit(out, hit);
+        }
+        if (inner.contains("filenames") && inner["filenames"].is_array()) {
+            for (const auto& name : inner["filenames"]) {
+                if (!name.is_string())
+                    continue;
+                push_search_hit(out, nlohmann::json{{"path", name.get<std::string>()}});
+            }
+        }
+    }
+}
+
+void append_search_session_items(const std::string& tool_name, const nlohmann::json& env,
+                                 const std::string& now, nlohmann::json& items_patch)
+{
+    std::vector<SearchHitMemory> rows;
+    collect_search_hits(env, rows);
+    for (const auto& row : rows) {
+        ArtifactKind kind = ArtifactKind::File;
+        if (row.kind == "picture")
+            kind = ArtifactKind::Image;
+        else if (row.kind == "video")
+            kind = ArtifactKind::Video;
+        else if (row.kind == "recording")
+            kind = ArtifactKind::Audio;
+        else if (row.kind == "reading")
+            kind = ArtifactKind::Text;
+        const std::string id = !row.artifact.empty()
+            ? sanitize_artifact_id("lib_" + (row.device.empty() ? std::string{} : row.device + "_") + row.artifact)
+            : sanitize_artifact_id("lib_" + infer_artifact_id(row.path, ArtifactRole::SearchResults, kind));
+        std::string summary = row.title.empty() ? row.path : row.title;
+        if (!row.device.empty())
+            summary += " on " + row.device;
+        nlohmann::json locator = {{"path", row.path}};
+        if (!row.device.empty())
+            locator["device"] = row.device;
+        nlohmann::json metadata = {{"tool", tool_name}};
+        if (!row.kind.empty())
+            metadata["kind"] = row.kind;
+        if (!row.device.empty())
+            metadata["device"] = row.device;
+        if (!row.via.empty())
+            metadata["via"] = row.via;
+        if (!row.cache.empty())
+            metadata["cache_path"] = row.cache;
+        if (!row.artifact.empty())
+            metadata["artifact"] = row.artifact;
+        items_patch[id] = {
+            {"id", id},
+            {"kind", to_string(kind)},
+            {"role", to_string(ArtifactRole::SearchResults)},
+            {"origin", {
+                {"type", "tool"},
+                {"tool_name", tool_name},
+                {"source", to_string(ArtifactSource::ReturnedByTool)},
+            }},
+            {"locator", std::move(locator)},
+            {"created_at", now},
+            {"last_used_at", now},
+            {"use_count", 1},
+            {"summary", std::move(summary)},
+            {"metadata", std::move(metadata)},
+        };
+    }
+}
+
 std::string summarize_mcp_observation(const std::string& server,
                                       const std::string& tool,
                                       const nlohmann::json& env,
@@ -923,6 +1091,10 @@ nlohmann::json session_persist_artifacts_from_result(const std::string& session_
             nlohmann::json item = search_index_session_item(args, env, now);
             if (item.is_object() && item.contains("id") && item["id"].is_string())
                 items_patch[item["id"].get<std::string>()] = std::move(item);
+            continue;
+        }
+        if ((tool_name == "library_search" || tool_name == "file_search") && capture_artifacts) {
+            append_search_session_items(tool_name, env, now, items_patch);
             continue;
         }
         if (!tool_produces_path_artifact(tool_name) || !capture_artifacts)
@@ -1230,6 +1402,24 @@ nlohmann::json session_persist_artifacts_from_result(const std::string& session_
             // ── info_lookup ──────────────────────────────────────────────────
             // Every lookup keeps query + kind. App lookups also keep the
             // resolved name + exe so "open it" does not look the app up again.
+            else if (name == "library_search" || name == "file_search") {
+                std::vector<SearchHitMemory> rows;
+                if (env_ptr)
+                    collect_search_hits(*env_ptr, rows);
+                if (!rows.empty()) {
+                    const SearchHitMemory* shown = &rows.front();
+                    nlohmann::json out = nlohmann::json::array();
+                    for (const auto& row : rows) {
+                        out.push_back(row.path);
+                        if (shown->device.empty() && !row.device.empty())
+                            shown = &row;
+                    }
+                    d["path"] = shown->path;
+                    d["output_files"] = std::move(out);
+                    if (!shown->device.empty())
+                        d["device"] = shown->device;
+                }
+            }
             else if (name == "info_lookup") {
                 const std::string kind = json_str(args, "kind");
                 if (!kind.empty())
