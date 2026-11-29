@@ -196,32 +196,24 @@ ExecuteResult do_library_search(const nlohmann::json& args)
         }
         roots = std::move(kept);
     }
-    if (roots.empty()) {
-        nlohmann::json payload = {
-            {"tool", "library_search"},
-            {"hits", nlohmann::json::array()},
-            {"stats", {{"peers", 0}, {"transcribe", query.transcribe ? "not_run" : "not_requested"}}},
-            {"note", peer_note.empty()
-                ? "No paired library is connected. This search sees profiles this host can read."
-                : peer_note},
-        };
-        return simple_ok(std::move(payload));
-    }
-
-    const media::search::LibraryResult found = media::search::search_library(query, roots);
-    if (!found.ok)
-        return fatal(found.error.empty() ? "library_search: failed" : found.error);
-    nlohmann::json payload = media::search::library_result_json(found);
-    payload["tool"] = "library_search";
+    nlohmann::json payload = {
+        {"tool", "library_search"},
+        {"hits", nlohmann::json::array()},
+        {"stats", {{"transcribe", query.transcribe ? "not_run" : "not_requested"}}},
+    };
     nlohmann::json sources = nlohmann::json::array();
-    const int local_matched = payload.contains("hits") && payload["hits"].is_array()
-                                  ? static_cast<int>(payload["hits"].size())
-                                  : 0;
     bool complete = true;
-    sources.push_back({{"device", "local"},
-                       {"status", found.ok ? "ok" : "error"},
-                       {"matched", local_matched}});
-#if !defined(__ANDROID__)
+    if (!roots.empty()) {
+        const media::search::LibraryResult found = media::search::search_library(query, roots);
+        if (!found.ok)
+            return fatal(found.error.empty() ? "library_search: failed" : found.error);
+        payload = media::search::library_result_json(found);
+        payload["tool"] = "library_search";
+        const int local_matched = payload.contains("hits") && payload["hits"].is_array()
+                                      ? static_cast<int>(payload["hits"].size())
+                                      : 0;
+        sources.push_back({{"device", "local"}, {"status", "ok"}, {"matched", local_matched}});
+    }
     if (where != "here") {
         const nlohmann::json remote_body = {
             {"query", query.text},
@@ -235,7 +227,7 @@ ExecuteResult do_library_search(const nlohmann::json& args)
         const std::string mesh = media::search::host::library_mesh(remote_body.dump());
         const nlohmann::json doc = nlohmann::json::parse(mesh.empty() ? "{}" : mesh, nullptr, false);
         if (doc.is_object()) {
-            if (doc.contains("hits") && doc["hits"].is_array()) {
+            if (doc.contains("hits") && doc["hits"].is_array() && payload["hits"].is_array()) {
                 for (const auto& hit : doc["hits"]) {
                     if (hit.is_object())
                         payload["hits"].push_back(hit);
@@ -249,13 +241,39 @@ ExecuteResult do_library_search(const nlohmann::json& args)
                 complete = false;
         }
     }
-#endif
+    int peers = 0;
+    bool any_ok = false;
+    bool any_denied = false;
+    bool any_offline = false;
+    for (const auto& source : sources) {
+        if (!source.is_object() || source.value("device", std::string{}) == "local")
+            continue;
+        ++peers;
+        const std::string status = source.value("status", std::string{});
+        if (status == "ok" || status == "partial")
+            any_ok = true;
+        else if (status == "denied")
+            any_denied = true;
+        else
+            any_offline = true;
+    }
+    if (!payload["stats"].is_object())
+        payload["stats"] = nlohmann::json::object();
+    payload["stats"]["peers"] = peers;
     payload["sources"] = std::move(sources);
     payload["complete"] = complete;
-    if (!peer_note.empty() && !payload.contains("note"))
+    const bool any_hit = payload["hits"].is_array() && !payload["hits"].empty();
+    if (!any_hit && peers == 0 && roots.empty()) {
+        payload["note"] = peer_note.empty()
+            ? "No paired library is connected."
+            : peer_note;
+    } else if (!any_hit && !any_ok && any_denied && !any_offline) {
+        payload["note"] = "Library search is off on the paired device.";
+    } else if (!any_hit && !any_ok && any_offline && !any_denied) {
+        payload["note"] = "The paired device could not be reached.";
+    } else if (!peer_note.empty()) {
         payload["note"] = peer_note;
-    else if (!peer_note.empty())
-        payload["note"] = payload.value("note", std::string{}) + " " + peer_note;
+    }
     return simple_ok(std::move(payload));
 }
 
@@ -270,8 +288,8 @@ ToolDef make_library_search()
         "local day the file was saved. A recording with no transcript is still listed "
         "(has_text false). This tool does not transcribe. "
         "where=here is the device running this turn: the phone profile on the phone, "
-        "the desktop profile on the desktop. where=peers is only a library the host "
-        "has already authorized. where=all is both. "
+        "the desktop profile on the desktop. where=peers dials each paired device "
+        "whose library search grant is on. where=all is both. "
         "Pass roots for a camera or movies folder outside the profile. "
         "day is today, yesterday, or YYYY-MM-DD. from and to are inclusive.",
         nlohmann::json{

@@ -68,7 +68,7 @@ std::string mesh_search(std::string_view request_json)
             status = "denied";
         else if (http == 404)
             status = "unsupported";
-        else if (http != 200) {
+        if (http != 200) {
             sources.push_back({{"device", id}, {"status", status}, {"matched", 0}});
             complete = false;
             continue;
