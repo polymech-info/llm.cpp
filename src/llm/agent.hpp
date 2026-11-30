@@ -93,6 +93,10 @@ struct Turn {
     /// system and planner prompts as ${USER_LOCATION}, or appended when the
     /// prompt file does not name that token.
     std::string              user_location;
+    /// Android window for this turn, one line ("1280x800 dp, landscape,
+    /// large tablet window, 2560x1600 px"). Empty on a desktop turn. Injected
+    /// as ${SCREEN}, or appended when the prompt file does not name that token.
+    std::string              screen;
     /// When true with a non-empty folder_hint, path tools (FS / search / pictures /
     /// service) hard-deny any path outside that folder (`--fs-jail` / serve hosts).
     bool                     fs_jail = false;
@@ -330,6 +334,11 @@ inline std::string normalize_user_location(std::string line)
 /// location; put that on `Turn::user_location` only.
 void set_cached_user_location(std::string line);
 std::string cached_user_location();
+
+/// Last Android window line. Same rule as the location cache: a desktop
+/// server stores the phone's line on `Turn::screen` and does not call this.
+void set_cached_screen(std::string line);
+std::string cached_screen();
 
 /// Which API endpoint/transport the agent uses to talk to the LLM.
 /// ChatCompletion: POST /chat/completions — OpenAI-compatible, broad router support.

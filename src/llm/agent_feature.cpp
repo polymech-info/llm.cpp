@@ -1301,6 +1301,9 @@ public:
                 const bool substituted =
                     turn.system_prompt_override.find("${USER_LOCATION}") != std::string::npos;
                 run.system_prompt += detail::user_location_prompt_suffix(turn, substituted);
+                const bool screen_substituted =
+                    turn.system_prompt_override.find("${SCREEN}") != std::string::npos;
+                run.system_prompt += detail::screen_prompt_suffix(turn, screen_substituted);
             }
             run.system_prompt_set     = true;
             run.system_prompt_is_null = turn.system_prompt_is_null;
@@ -1566,6 +1569,11 @@ void apply_planner_tool_selection(Turn& turn, const ProviderSettings& provider)
             || (turn.planner_prompt_override_set
                 && turn.planner_prompt_override.find("${USER_LOCATION}") != std::string::npos);
         system += detail::user_location_prompt_suffix(turn, location_substituted);
+        const bool screen_substituted =
+            from_file.content.find("${SCREEN}") != std::string::npos
+            || (turn.planner_prompt_override_set
+                && turn.planner_prompt_override.find("${SCREEN}") != std::string::npos);
+        system += detail::screen_prompt_suffix(turn, screen_substituted);
     }
 
     // Dedicated planner provider/model overrides (settings.json `chat.planner_router` /

@@ -12,7 +12,9 @@
 #include "pm/node/library_search.hpp"
 #endif
 
+#include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -30,6 +32,25 @@ std::string library_lower(std::string text)
     for (char& c : text)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return text;
+}
+
+void sort_hits_newest(nlohmann::json& hits)
+{
+    if (!hits.is_array() || hits.size() < 2)
+        return;
+    std::stable_sort(hits.begin(), hits.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
+        const auto when = [](const nlohmann::json& hit) {
+            return hit.is_object() ? hit.value("when_ms", static_cast<std::int64_t>(0)) : static_cast<std::int64_t>(0);
+        };
+        const auto left = when(a);
+        const auto right = when(b);
+        if (left != right)
+            return left > right;
+        const auto title = [](const nlohmann::json& hit) {
+            return hit.is_object() ? hit.value("title", std::string{}) : std::string{};
+        };
+        return title(a) < title(b);
+    });
 }
 
 bool same_device(const std::string& want, const std::string& device, const std::string& role)
@@ -242,6 +263,7 @@ ExecuteResult do_library_search(const nlohmann::json& args)
                 complete = false;
         }
     }
+    sort_hits_newest(payload["hits"]);
     int peers = 0;
     bool any_ok = false;
     bool any_denied = false;

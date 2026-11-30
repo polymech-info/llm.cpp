@@ -741,6 +741,7 @@ static media::commands::VariableMap build_agent_prompt_vars(const Turn& turn,
             : turn.user_location;
     }
     vars["USER_LOCATION"] = user_location.empty() ? "(unknown)" : user_location;
+    vars["SCREEN"] = turn.screen.empty() ? "(not reported)" : turn.screen;
 
     append_security_consent_prompt_vars(vars, turn.user_prompt);
 
@@ -769,6 +770,19 @@ std::string user_location_prompt_suffix(const Turn& turn, bool already_substitut
         + user_location
         + ". Use it when the user says \"near me\" or \"here\". "
         + "An IP estimate is not a street address. A line that starts with GPS is the phone's own fix.\n";
+}
+
+std::string screen_prompt_suffix(const Turn& turn, bool already_substituted)
+{
+    if (already_substituted || turn.screen.empty())
+        return {};
+    return "\nScreen: "
+        + turn.screen
+        + ". This is the Android window for this turn, not a desktop monitor. "
+        + "Under 600 dp wide is a phone window. From 600 dp it is a tablet window. "
+        + "From 840 dp it is a large tablet window. Portrait is taller than wide. "
+        + "Landscape is wider than tall. A phone turned sideways can be a tablet window. "
+        + "Do not assume a narrow portrait phone.\n";
 }
 
 // ── Date / time ───────────────────────────────────────────────────────────────

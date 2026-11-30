@@ -773,6 +773,62 @@ nlohmann::json service_spend(const std::string& profile_dir, std::string& err)
   return out;
 }
 
+nlohmann::json service_spend_view(const std::string& profile_dir, const nlohmann::json& query, std::string& err)
+{
+  pm::cms::CmsSession session;
+  if (!open_session(profile_dir, session, err))
+    return {};
+
+  const auto spend = pm::cms::get_ai_gateway_me_spend(session.base, session.bearer);
+  if (!spend.ok) {
+    err = spend.err.empty() ? "Couldn't load Tanit spending" : spend.err;
+    return {};
+  }
+
+  nlohmann::json out = {{"spend", spend.json}};
+
+  const auto balance = pm::cms::get_ai_gateway_me_balance(session.base, session.bearer);
+  if (balance.ok)
+    out["balance"] = balance.json;
+
+  pm::cms::AiGatewaySpendRollupQuery rollup_query;
+  rollup_query.report = true;
+  const bool ranged = query.is_object() &&
+      ((query.contains("start_date") && query["start_date"].is_string() &&
+        !query["start_date"].get<std::string>().empty()) ||
+       (query.contains("end_date") && query["end_date"].is_string() &&
+        !query["end_date"].get<std::string>().empty()));
+  if (ranged) {
+    if (query.contains("start_date") && query["start_date"].is_string())
+      rollup_query.start_date = query["start_date"].get<std::string>();
+    if (query.contains("end_date") && query["end_date"].is_string())
+      rollup_query.end_date = query["end_date"].get<std::string>();
+  } else if (query.is_object() && query.contains("days_back") && query["days_back"].is_number_integer()) {
+    rollup_query.days_back = query["days_back"].get<int>();
+  } else {
+    rollup_query.days_back = 7;
+  }
+  const auto rollup = pm::cms::get_ai_gateway_me_spend_rollup(
+      session.base, session.bearer, rollup_query);
+  if (rollup.ok)
+    out["rollup"] = rollup.json;
+
+  pm::cms::AiGatewaySpendLogsQuery logs_query;
+  logs_query.days_back = 30;
+  logs_query.page = 1;
+  logs_query.page_size = 100;
+  const auto logs = pm::cms::get_ai_gateway_me_spend_logs(session.base, session.bearer, logs_query);
+  if (logs.ok)
+    out["logs"] = logs.json;
+
+  std::string base = session.base;
+  while (!base.empty() && (base.back() == '/' || base.back() == '\\'))
+    base.pop_back();
+  if (!base.empty())
+    out["invoicesUrl"] = base + "/profile/purchases";
+  return out;
+}
+
 nlohmann::json service_post_create(const std::string& profile_dir,
                                    const std::string& image_path,
                                    const std::string& title,

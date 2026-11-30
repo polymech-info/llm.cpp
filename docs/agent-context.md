@@ -89,6 +89,8 @@ They are different calls. None of them is the chat transcript.
 | System | `system-prompt.md` / `system-prompt.android.md` | `SystemPromptFeature` → `load_system_prompt_md` | Persona, tool policy, `${...}` substitution. Dynamic blocks are appended in `build_system_prompt_impl`, not inside the file. |
 | Planner | `planner-prompt.md` / `planner-prompt.android.md` | `PlannerFeature` | Pre-pass. Picks tools and writes `intent` / `action` / `subject` / `confidence`. Sees a tighter copy of recent turns, session items, and rules (`append_planner_session_memory`). |
 | Realtime | `realtime-prompt.md` / `realtime-prompt.android.md` | voice session, not the text agent | Talks. Work is delegated with `run_pm_agent`. It does not receive the text agent's `## Recent turns`. |
+
+Android turns also substitute `${SCREEN}` (window dp, portrait or landscape, phone / tablet / large tablet). A desktop prompt without that token still receives the line when the phone sent `tanit.screen`.
 | Mode overlay | `mode-<name>.md` | system prompt, when `Turn.mode != Auto` | Short behavior note (`lookup`, `execute`, `create`, `followup`, …). Planner sets the mode from intent. |
 
 `user-preferences.md` is appended only when `AgentContextFeature::Preferences`

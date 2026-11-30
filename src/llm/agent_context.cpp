@@ -1154,6 +1154,7 @@ static std::string build_system_prompt_impl(const Turn& turn,
     };
     if (context_on(ACF::Location))
         s << user_location_prompt_suffix(turn, prompt_has("${USER_LOCATION}"));
+    s << screen_prompt_suffix(turn, prompt_has("${SCREEN}"));
     append_agent_tooling_and_context(s, turn, tools, ContextSections{
         .identity = external.empty(),
         .selection = context_on(ACF::Selection) && !prompt_has("${CURRENT_SELECTION}"),
@@ -1580,6 +1581,8 @@ namespace {
 
 std::mutex g_user_location_mu;
 std::string g_user_location;
+std::mutex g_screen_mu;
+std::string g_screen;
 
 } // namespace
 
@@ -1594,6 +1597,19 @@ std::string cached_user_location()
 {
     std::lock_guard<std::mutex> lock(g_user_location_mu);
     return g_user_location;
+}
+
+void set_cached_screen(std::string line)
+{
+    line = normalize_user_location(std::move(line));
+    std::lock_guard<std::mutex> lock(g_screen_mu);
+    g_screen = std::move(line);
+}
+
+std::string cached_screen()
+{
+    std::lock_guard<std::mutex> lock(g_screen_mu);
+    return g_screen;
 }
 
 } // namespace media::llm::agent

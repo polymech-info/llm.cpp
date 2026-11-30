@@ -112,6 +112,10 @@ std::string render_prompt_file(const std::string& raw,
 /// `already_substituted` is false (the prompt file already names ${USER_LOCATION}).
 std::string user_location_prompt_suffix(const Turn& turn, bool already_substituted);
 
+/// Extra paragraph when `turn.screen` is set and the prompt file does not
+/// already name ${SCREEN}.
+std::string screen_prompt_suffix(const Turn& turn, bool already_substituted);
+
 // ── Date / time ───────────────────────────────────────────────────────────────
 
 /// "YYYY-MM-DDTHH:MM:SS±HH:MM (Timezone Name)" for the host's local clock.
