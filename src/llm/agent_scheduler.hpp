@@ -98,7 +98,8 @@ nlohmann::json run_due(std::chrono::system_clock::time_point now,
                        std::function<AgentTickResult(const ScheduledTask&)> run_agent,
                        std::function<bool()> should_stop = {},
                        std::function<std::chrono::system_clock::time_point()> now_source = {},
-                       std::function<AgentTickResult(const ScheduledTask&)> run_tool = {});
+                       std::function<AgentTickResult(const ScheduledTask&)> run_tool = {},
+                       const std::string& only_id = {});
 
 /// Next best-effort reminder and next time-sensitive reminder, separately.
 nlohmann::json schedule_next_wakeup();

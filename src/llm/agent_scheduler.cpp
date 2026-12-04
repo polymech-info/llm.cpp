@@ -346,7 +346,8 @@ nlohmann::json run_due(std::chrono::system_clock::time_point now,
                        std::function<AgentTickResult(const ScheduledTask&)> run_agent,
                        std::function<bool()> should_stop,
                        std::function<std::chrono::system_clock::time_point()> now_source,
-                       std::function<AgentTickResult(const ScheduledTask&)> run_tool) {
+                       std::function<AgentTickResult(const ScheduledTask&)> run_tool,
+                       const std::string& only_id) {
     int agent_runs = 0;
     int notification_runs = 0;
     int tool_runs = 0;
@@ -366,6 +367,8 @@ nlohmann::json run_due(std::chrono::system_clock::time_point now,
     for (const auto& listed : tasks) {
         if (should_stop && should_stop())
             break;
+        if (!only_id.empty() && listed.id != only_id)
+            continue;
         if (!listed.enabled || !listed.next_run_at || now < *listed.next_run_at)
             continue;
         const DueBeginResult began = task_store_begin_due(listed.id, now, run_agents);
