@@ -675,6 +675,59 @@ bool task_store_cancel(const std::string& id) {
     return true;
 }
 
+bool task_store_enable(const std::string& id) {
+    auto& s = store();
+    std::unique_lock<std::mutex> lk(s.mutex);
+    ensure_tasks_loaded_locked(s);
+    auto it = s.tasks.find(id);
+    if (it == s.tasks.end()) return false;
+    ScheduledTask next = it->second;
+    const auto now = std::chrono::system_clock::now();
+    next.enabled = true;
+    if (next.occurrence_status == OccurrenceStatus::Cancelled
+        || next.occurrence_status == OccurrenceStatus::Interrupted)
+        next.occurrence_status = OccurrenceStatus::None;
+    if (!next.next_run_at || *next.next_run_at <= now) {
+        next.next_run_at = compute_initial_next_run(next.schedule);
+        if (!next.next_run_at || *next.next_run_at <= now)
+            next.next_run_at = now + std::chrono::seconds(1);
+    }
+    next.generation += 1;
+    next.updated_at = now_iso8601();
+    if (!persist_task_locked(next)) {
+        logger::warn("[scheduler] enable persist failed id=" + id);
+        return false;
+    }
+    it->second = std::move(next);
+    dump_debug_files_locked(s);
+    return true;
+}
+
+bool task_store_make_due(const std::string& id) {
+    auto& s = store();
+    std::unique_lock<std::mutex> lk(s.mutex);
+    ensure_tasks_loaded_locked(s);
+    auto it = s.tasks.find(id);
+    if (it == s.tasks.end()) return false;
+    ScheduledTask next = it->second;
+    if (next.occurrence_status == OccurrenceStatus::Running) return false;
+    next.enabled = true;
+    next.next_run_at = std::chrono::system_clock::now();
+    if (next.occurrence_status == OccurrenceStatus::Cancelled
+        || next.occurrence_status == OccurrenceStatus::Interrupted
+        || next.occurrence_status == OccurrenceStatus::Completed)
+        next.occurrence_status = OccurrenceStatus::None;
+    next.generation += 1;
+    next.updated_at = now_iso8601();
+    if (!persist_task_locked(next)) {
+        logger::warn("[scheduler] make-due persist failed id=" + id);
+        return false;
+    }
+    it->second = std::move(next);
+    dump_debug_files_locked(s);
+    return true;
+}
+
 DueBeginResult task_store_begin_due(const std::string& id,
                                     std::chrono::system_clock::time_point now,
                                     bool run_agents) {

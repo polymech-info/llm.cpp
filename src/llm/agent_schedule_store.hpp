@@ -131,6 +131,14 @@ bool task_store_update(const ScheduledTask& task);
 /// Mark as disabled (does not erase) and bump generation. Returns false if not found.
 bool task_store_cancel(const std::string& id);
 
+/// Enable a disabled task again. A missing or past next run is rebuilt from the spec.
+/// Does not start the run. Returns false if not found.
+bool task_store_enable(const std::string& id);
+
+/// Make one task due now so the next pass can run it. A task already running is left alone.
+/// Returns false if not found or already running.
+bool task_store_make_due(const std::string& id);
+
 enum class DueBeginAction {
     Skip,
     Claimed,
