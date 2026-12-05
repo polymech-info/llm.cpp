@@ -33,6 +33,7 @@
 #include "llm/tools/commons/PathToolCommons.hpp"
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include "pm_android_search_host.hpp"
 #endif
 
 #include <algorithm>
@@ -888,6 +889,47 @@ std::vector<std::string> file_search_preset_inputs()
     return inputs;
 }
 
+#if defined(__ANDROID__)
+void merge_paired_shared_hits(nlohmann::json& result, const std::string& query, bool contents, bool case_sensitive)
+{
+    const std::string raw = pm::android::search_paired_shared_folders(query, contents, case_sensitive, 40);
+    const nlohmann::json extra = nlohmann::json::parse(raw.empty() ? "{}" : raw, nullptr, false);
+    if (!extra.is_object() || !extra.contains("hits") || !extra["hits"].is_array())
+        return;
+    if (result.contains("filenames") && result["filenames"].is_array()) {
+        for (const auto& hit : extra["hits"]) {
+            if (!hit.is_object())
+                continue;
+            const std::string path = hit.value("path", std::string{});
+            if (path.empty())
+                continue;
+            bool seen = false;
+            for (const auto& have : result["filenames"]) {
+                if (have.is_string() && have.get<std::string>() == path) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen)
+                result["filenames"].push_back(path);
+        }
+        result["num_files"] = static_cast<int>(result["filenames"].size());
+    } else {
+        if (!result.contains("hits") || !result["hits"].is_array())
+            result["hits"] = nlohmann::json::array();
+        for (const auto& hit : extra["hits"]) {
+            if (hit.is_object())
+                result["hits"].push_back(hit);
+        }
+        result["num_hits"] = static_cast<int>(result["hits"].size());
+    }
+    if (extra.contains("note") && extra["note"].is_string()
+        && ((result.contains("hits") && result["hits"].empty())
+            || (result.contains("filenames") && result["filenames"].empty())))
+        result["note"] = extra["note"];
+}
+#endif
+
 } // namespace
 
 // Tool-only bounds. CLI and the UI keep an unlimited scan.
@@ -904,6 +946,8 @@ ExecuteResult do_file_search(const nlohmann::json& args) {
         query = args["pattern"].get<std::string>();
     if (query.empty())
         return fatal("file_search: 'query' (string) is required and non-empty");
+    const bool preset_search = !(args.contains("inputs") && args["inputs"].is_array() && !args["inputs"].empty())
+        && !(args.contains("path") && args["path"].is_string() && !args["path"].get<std::string>().empty());
 
     // inputs: prefer "inputs" array, fall back to "path" string.
     // When both are omitted, FileSearch preset: current directory, then bookmarks.
@@ -1095,6 +1139,10 @@ ExecuteResult do_file_search(const nlohmann::json& args) {
     }
 
     if (!sr.stats.empty()) result["stats"] = sr.stats;
+#if defined(__ANDROID__)
+    if (preset_search)
+        merge_paired_shared_hits(result, query, req.mode == media::search::Mode::Grep, req.case_sensitive);
+#endif
 
     PerFileResult agg;
     agg.path   = "<aggregate>";
@@ -1704,6 +1752,10 @@ ToolDef make_file_search() {
         "head_limit 0 removes the hit cap. Name search is not byte-capped. Read-only. "
         "When inputs and path are omitted, searches the current directory first "
         "(if any), then the user's searchable folder bookmarks, in that order. "
+#if defined(__ANDROID__)
+        "On a phone, that same call also searches shared folders marked searchable on each paired computer. "
+#endif
+       
         "Markdown/code headings: indexer=rg, regex=true, query like \"^### grant\" or \"^## Commands\".",
         nlohmann::json{
             {"type", "object"},
