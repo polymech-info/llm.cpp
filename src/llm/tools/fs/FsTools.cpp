@@ -2093,8 +2093,20 @@ ExecuteResult do_download_url(const nlohmann::json& args) {
 }
 
 ToolDef make_download_url() {
-    return ToolDef{
-        "download_url",
+#if defined(__ANDROID__)
+    const char* summary =
+        "Download one http(s) URL into the Tanit profile. "
+        "Default folder is profile/downloads unless path is set. "
+        "path may be a directory or a file path that sets the saved name. "
+        "Relative paths resolve like write_file and are checked by the same write guard. "
+        "Refuses loopback, private, and link-local hosts, including after a redirect. "
+        "One attempt, no retries, stops on the Stop button. Body cap is 2 GB. "
+        "Without a file path, the saved name is the server filename, else the URL's last segment. "
+        "A name with no extension is sniffed from the bytes. "
+        "Optional filename is used only when those are empty. "
+        "Names are sanitized; an existing file is saved as name-2, name-3, …";
+#else
+    const char* summary =
         "Download one http(s) URL into the current folder, or into path when set. "
         "The current folder is the open Files folder, or the folder --src opened. "
         "path may be a directory, or a file path that sets the saved name. "
@@ -2106,7 +2118,11 @@ ToolDef make_download_url() {
         "Without a file path, the saved name is the server filename, else the URL's last segment. "
         "A name with no extension is sniffed from the bytes. "
         "Optional filename is used only when those are empty. "
-        "Names are sanitized; an existing file is saved as name-2, name-3, …",
+        "Names are sanitized; an existing file is saved as name-2, name-3, …";
+#endif
+    return ToolDef{
+        "download_url",
+        summary,
         nlohmann::json{
             {"type", "object"},
             {"properties", {
