@@ -492,7 +492,8 @@ void TranslationSession::Impl::dispatch_event(const nlohmann::json& j) {
         emit_error(api_err);
         if (code == "invalid_api_key" || code == "authentication_error"
             || code == "auth_error"   || code == "authorization_error"
-            || code == "access_denied") {
+            || code == "access_denied" || code == "expired_secret_key"
+            || code == "insufficient_quota") {
             if (cb.on_auth_error) cb.on_auth_error(api_err);
         }
         stop_flag.store(true);
