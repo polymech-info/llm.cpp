@@ -762,7 +762,6 @@ nlohmann::json service_spend(const std::string& profile_dir, std::string& err)
   nlohmann::json out = {
       {"spend", json_number(spend.json, "spend")},
       {"currency", json_string(spend.json, "currency").empty() ? "usd" : json_string(spend.json, "currency")},
-      {"budgetDuration", json_string(spend.json, "budgetDuration", "budget_duration")},
       {"source", source},
       {"entries", std::move(entries)},
   };
@@ -770,6 +769,16 @@ nlohmann::json service_spend(const std::string& profile_dir, std::string& err)
     out["maxBudget"] = spend.json["maxBudget"].get<double>();
   else if (spend.json.contains("max_budget") && spend.json["max_budget"].is_number())
     out["maxBudget"] = spend.json["max_budget"].get<double>();
+
+  const auto balance = pm::cms::get_ai_gateway_me_balance(session.base, session.bearer);
+  if (balance.ok && balance.json.is_object()) {
+    if (balance.json.contains("purchasedCredits") && balance.json["purchasedCredits"].is_number())
+      out["purchasedCredits"] = balance.json["purchasedCredits"].get<double>();
+    if (balance.json.contains("totalSpend") && balance.json["totalSpend"].is_number())
+      out["creditSpend"] = balance.json["totalSpend"].get<double>();
+    if (balance.json.contains("remaining") && balance.json["remaining"].is_number())
+      out["creditRemaining"] = balance.json["remaining"].get<double>();
+  }
   return out;
 }
 
