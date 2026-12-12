@@ -306,10 +306,29 @@ Today: `tools[]` is ignored (compat). When this surface is productized, **reject
 | POST | `/v1/audio/source` | Body `{ input, mic?, loopback? }`. Switch, or store the input while idle |
 | GET | `/v1/audio/stream` | Raw s16le, 48 kHz stereo, while a capture is running. 409 while idle |
 
-Auth (when `--serve-api-key` / `TANIT_SERVE_API_KEY` set): required on every
-`/v1/*` route except `GET /v1/models` on the direct HTTP port. `/health` and `/ready` stay open.
-Host-tool register and list, and `POST /v1/browser/page-model/rank`, are machine-local
-(403 from a paired phone). A paired-device token is a second bearer; see LAN pairing below.
+**Desktop HTTP authorization:** loopback is not a credential. `/health` and `/ready`
+stay open; `GET /v1/models` also permits direct HTTP discovery. A working discovery
+request does not demonstrate access to chat. An empty `--serve-api-key` and unset
+`TANIT_SERVE_API_KEY` leave no serve-key access, even if startup says `auth=off`.
+Protected routes require `Authorization: Bearer <serve-key>` or an authorized
+paired-device token with the appropriate grant. Missing credentials return 401.
+Host-tool registration/listing, `POST /v1/browser/page-model/rank`, typeahead
+presets and name search require **both** a machine-local request and the serve
+key. Phone pairing does not grant local administration. See `desktop_gate.cpp`
+and `pm/server/features.hpp` in `packages/server.cpp`.
+
+In Automatic mode the Chrome native host launches its own loopback agent with a per-launch
+`TANIT_SERVE_API_KEY` in the child environment. `TANIT_SERVE_KEY_ONCE=1`
+asks the Windows CLI to remove it from the environment after reading the options,
+before starting child tools. The host authenticates HTTP and SSE, including
+provider registration. The reverse browser-tool connection uses a different
+session token. Existing server mode requires explicit configuration in Chrome
+Options, an exact local CLI executable match and a serve key verified against
+`GET /v1/host-tool-providers`. The host uses Windows Credential Manager and
+disconnects without terminating the configured server. Neither mode automatically
+adopts a tray agent or a discovered LAN node;
+see [node pairing and discovery](../../server.cpp/docs/node-pair-discovery.md).
+
 Unknown `/v1/*` routes do not inherit `chat`: paired-device scope routing is
 explicit and defaults to deny. Request bodies are capped at 500 MiB process-wide;
 individual routes such as VFS writes keep their smaller limits.
@@ -372,8 +391,8 @@ on completions. `files` is `POST /v1/ui/open-file` and `/v1/vfs/*`.
 capture plus pointer and key injection). `audio` is `/v1/audio/*` (microphone, loopback,
 and mix). A chat-only device cannot call either. Ask for them
 on the ticket (`--pair-scopes chat,files,tools,video,audio` or `POST /v1/lan/pair/begin`).
-Host-tool providers and page-model rank stay on the desktop. The serve API key is full
-access, including video. Direct loopback with an empty serve key stays open, as before.
+Host-tool providers and page-model rank stay on the desktop. The agent serve key
+grants access to enabled routes including video; a loopback address alone does not.
 
 | Method | Path | Who |
 |--------|------|-----|

@@ -772,12 +772,15 @@ nlohmann::json service_spend(const std::string& profile_dir, std::string& err)
 
   const auto balance = pm::cms::get_ai_gateway_me_balance(session.base, session.bearer);
   if (balance.ok && balance.json.is_object()) {
-    if (balance.json.contains("purchasedCredits") && balance.json["purchasedCredits"].is_number())
-      out["purchasedCredits"] = balance.json["purchasedCredits"].get<double>();
-    if (balance.json.contains("totalSpend") && balance.json["totalSpend"].is_number())
-      out["creditSpend"] = balance.json["totalSpend"].get<double>();
-    if (balance.json.contains("remaining") && balance.json["remaining"].is_number())
-      out["creditRemaining"] = balance.json["remaining"].get<double>();
+    // usage/me sends these as decimal strings. A number-only copy drops the wallet.
+    auto copy_amount = [&](const char* from, const char* to) {
+      if (!balance.json.contains(from) || balance.json[from].is_null())
+        return;
+      out[to] = json_number(balance.json, from);
+    };
+    copy_amount("purchasedCredits", "purchasedCredits");
+    copy_amount("totalSpend", "creditSpend");
+    copy_amount("remaining", "creditRemaining");
   }
   return out;
 }

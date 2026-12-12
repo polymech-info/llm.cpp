@@ -551,8 +551,8 @@ void pm_image_register_llm(CLI::App& app, PmImageCliState& s) {
         "raise for stress with many waiting clients).")
         ->group("Server");
     s.llm_agent_cmd->add_option("--serve-api-key", s.ag_serve_api_key,
-        "Require Authorization: Bearer <key> on /v1/* when set. "
-        "Empty = open (dev). Overrides TANIT_SERVE_API_KEY when passed.")
+        "Set the bearer for protected agent routes. Loopback alone does not authorize requests. "
+        "Overrides TANIT_SERVE_API_KEY when passed.")
         ->group("Server");
     s.llm_agent_cmd->add_flag(
         "--fs-jail", s.ag_serve_fs_jail,
