@@ -230,8 +230,9 @@ Today: `tools[]` is ignored (compat). When this surface is productized, **reject
 3. Preset/defaults inherited. Client `tools[]` is **not** an executor and must
    not be merged. Capabilities arrive as trusted providers / MCP.
 4. Headless consent: `--consent-ui` is `auto-deny`, `auto-allow`, `cli`, `win32`,
-   or `stream`. An empty flag on a serve turn falls through to the preset, then
-   `auto-deny`. `stream` posts the card on the open SSE (or the realtime event
+   or `stream`. An empty `--serve` flag is `stream`: the card is posted on the
+   open SSE. A non-streaming caller has no card to answer, so that Ask is denied.
+   `stream` posts the card on the open SSE (or the realtime event
    queue) and blocks until `POST /v1/chat/consent`, the turn timeout, or the
    SSE client dropping. A process already listening
    keeps the mode it was started with.

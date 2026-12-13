@@ -531,7 +531,8 @@ void pm_image_register_llm(CLI::App& app, PmImageCliState& s) {
         "--serve", s.ag_serve,
         "Run an OpenAI-compatible HTTP daemon (GET /health, GET /v1/models, "
         "POST /v1/chat/completions). Turns inherit the same preset/tools/MCP/skills "
-        "pipeline as a normal `llm agent` run. Default consent is auto-deny. "
+        "pipeline as a normal `llm agent` run. Default consent is stream, "
+        "so the chat card can answer Ask. "
         "See docs/llm/llm-server.md.")
         ->group("Server");
     s.llm_agent_cmd->add_option("--host", s.ag_serve_host,
