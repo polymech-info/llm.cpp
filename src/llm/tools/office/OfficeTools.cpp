@@ -374,8 +374,21 @@ office::PropMap props_from_json(const nlohmann::json& args, std::string& error) 
         if (it.value().is_string()) props[it.key()] = it.value().get<std::string>();
         else if (it.value().is_boolean()) props[it.key()] = it.value().get<bool>() ? "true" : "false";
         else if (it.value().is_number()) props[it.key()] = it.value().dump();
-        else {
-            error = "prop values must be strings, numbers, or booleans";
+        else if (it.value().is_array()) {
+            std::string joined;
+            for (const auto &item : it.value()) {
+                if (!item.is_string() && !item.is_number() && !item.is_boolean()) {
+                    error = "prop values must be strings, numbers, booleans, or arrays of those";
+                    return {};
+                }
+                if (!joined.empty()) joined.push_back('\n');
+                if (item.is_string()) joined += item.get<std::string>();
+                else if (item.is_boolean()) joined += item.get<bool>() ? "true" : "false";
+                else joined += item.dump();
+            }
+            props[it.key()] = std::move(joined);
+        } else {
+            error = "prop values must be strings, numbers, booleans, or arrays of those";
             return {};
         }
     }
@@ -405,12 +418,17 @@ nlohmann::json file_schema() {
 nlohmann::json props_schema() {
     return {
         {"type", "object"},
-        {"description", "Properties: text, value, bold, italic, style, color, size, font, fill, preset, animation, background, transition, src, rows, cols, name, ref, x, y, w, h, title, or c1/c2 for an xlsx row. Values are strings, numbers, or booleans."},
+        {"description", "Properties: text, value, bold, italic, style, color, size, font, fill, preset, animation, background, transition, src, rows, cols, name, ref, x, y, w, h, title, content, bullets, or c1/c2 for an xlsx row. A slide takes title plus text, content, or bullets (a string or a list of lines). Values are strings, numbers, booleans, or arrays of those."},
         {"additionalProperties", {
             {"anyOf", nlohmann::json::array({
                 nlohmann::json{{"type", "string"}},
                 nlohmann::json{{"type", "number"}},
                 nlohmann::json{{"type", "boolean"}},
+                nlohmann::json{{"type", "array"}, {"items", {{"anyOf", nlohmann::json::array({
+                    nlohmann::json{{"type", "string"}},
+                    nlohmann::json{{"type", "number"}},
+                    nlohmann::json{{"type", "boolean"}},
+                })}}}},
             })},
         }},
     };
@@ -499,7 +517,7 @@ std::vector<ToolDef> office_tool_catalog() {
     const auto props = props_schema();
     const std::string description_tail = std::string(" ") + k_gap;
     return {
-        ToolDef{"office_create", "Create a blank .docx, .xlsx, or .pptx. Fails if the file already exists." + description_tail,
+        ToolDef{"office_create", "Create a blank .docx, .xlsx, or .pptx. Fails if the file already exists. An xlsx starts with one empty sheet named Sheet1; write cells on Sheet1, or add a sheet with a name to rename that blank sheet. A pptx starts with no slides; add a slide at / before adding shapes or pictures." + description_tail,
             {{"type", "object"}, {"properties", {{"path", path}}}, {"required", {"path"}}}},
         ToolDef{"office_view", "Read a document as markdown, plain text, an outline, or word/sheet/slide stats. Markdown on a spreadsheet includes cells. Embedded pictures come back as the placeholder embedded-image, not as image bytes. A document over 400 lines or 48 KiB must be read with offset and limit, the same window as file_read." + description_tail,
             {{"type", "object"}, {"properties", {
@@ -521,15 +539,15 @@ std::vector<ToolDef> office_tool_catalog() {
                 {"path", path},
                 {"selector", {{"type", "string"}, {"description", "Selector, for example paragraph[style=Heading1] or cell[value=Alice]."}}},
             }}, {"required", {"path", "selector"}}}},
-        ToolDef{"office_add", "Add a paragraph, run, table, row, cell, sheet, slide, shape, or picture." + description_tail,
+        ToolDef{"office_add", "Add a paragraph, run, table, row, cell, sheet, slide, shape, or picture. A slide is added at parent / with props.title and props.text (or content or bullets). Then add a shape or picture under /slide[n]. Adding a sheet to a workbook whose only sheet is still the empty Sheet1 reuses that sheet instead of leaving a blank one behind." + description_tail,
             {{"type", "object"}, {"properties", {
                 {"path", path},
-                {"parent", {{"type", "string"}, {"description", "Parent office path. Default /."}}},
-                {"type", {{"type", "string"}, {"description", "paragraph, run, table, row, cell, sheet, slide, shape, or picture."}}},
+                {"parent", {{"type", "string"}, {"description", "Parent office path. Default /. A slide uses /. A shape or picture uses /slide[n]. A sheet uses /. An xlsx row uses /SheetName."}}},
+                {"type", {{"type", "string"}, {"description", "paragraph, run, table, row, cell, sheet, slide, shape, textbox, or picture."}}},
                 {"props", props},
                 {"after", {{"type", "string"}}},
                 {"before", {{"type", "string"}}},
-                {"index", {{"type", "integer"}, {"description", "0-based for docx. 1-based row number for xlsx."}}},
+                {"index", {{"type", "integer"}, {"description", "0-based insert position for a docx block or a pptx slide. 1-based row number for xlsx."}}},
             }}, {"required", {"path", "type"}}}},
         ToolDef{"office_set", "Set properties on a node, including pptx animation, transition, and background, or find and replace text." + description_tail,
             {{"type", "object"}, {"properties", {

@@ -45,12 +45,12 @@ flowchart TD
         CAPI    -->|writes temp WAV| MINIAUDIO
     end
 
-    subgraph Models["dist/models/"]
+    subgraph Models["D:/models"]
         M1["vibevoice-realtime-0.5B-q8_0.gguf"]
         M2["tokenizer.gguf"]
         M3["voice-en-Carter_man.gguf"]
-        M4["voice-en-Emma_woman.gguf"]
-        M5["vibevoice-1.5B-*.gguf  (ASR / ref-audio; --asr flag)"]
+        M4["voice-en-Emma.gguf"]
+        M5["vibevoice-asr-q8_0.gguf  (optional ASR)"]
     end
 ```
 
@@ -112,17 +112,17 @@ sequenceDiagram
 # Smoke test — play immediately
 tanit-cli audio tts \
   --provider vibevoice \
-  --model-id  dist/models/vibevoice-realtime-0.5B-q8_0.gguf \
-  --tokenizer dist/models/tokenizer.gguf \
-  --voice-id  dist/models/voice-en-Carter_man.gguf \
+  --model-id  D:/models/vibevoice-realtime-0.5B-q8_0.gguf \
+  --tokenizer D:/models/tokenizer.gguf \
+  --voice-id  D:/models/voice-en-Carter_man.gguf \
   --text "Hello from VibeVoice."
 
 # Save WAV (no play)
 tanit-cli audio tts \
   --provider vibevoice \
-  --model-id  dist/models/vibevoice-realtime-0.5B-q8_0.gguf \
-  --tokenizer dist/models/tokenizer.gguf \
-  --voice-id  dist/models/voice-en-Carter_man.gguf \
+  --model-id  D:/models/vibevoice-realtime-0.5B-q8_0.gguf \
+  --tokenizer D:/models/tokenizer.gguf \
+  --voice-id  D:/models/voice-en-Carter_man.gguf \
   --text "Hello from VibeVoice." \
   --dst dist/tts-out/hello.wav --no-play
 ```
@@ -133,9 +133,9 @@ tanit-cli audio tts \
 {
   "kind":       "audioSpeak",
   "provider":   "vibevoice",
-  "model":      "dist/models/vibevoice-realtime-0.5B-q8_0.gguf",
-  "tokenizer":  "dist/models/tokenizer.gguf",
-  "voice":      "dist/models/voice-en-Carter_man.gguf",
+  "model":      "D:/models/vibevoice-realtime-0.5B-q8_0.gguf",
+  "tokenizer":  "D:/models/tokenizer.gguf",
+  "voice":      "D:/models/voice-en-Carter_man.gguf",
   "instance":   "vv-main",
   "text":       "Hello from xblox.",
   "outputPath": "dist/tts-out/hello.wav"
@@ -179,17 +179,13 @@ The 1.5B model does zero-shot speaker cloning from a ~5 s reference WAV. This is
 | `vibevoice-realtime-0.5B-q8_0.gguf` | fast TTS | pre-baked `voice-*.gguf` |
 | `vibevoice-1.5B-*.gguf` | quality TTS + voice cloning | reference WAV (`--ref-audio`) |
 
-The plumbing is already wired (`--ref-audio` CLI flag, `refAudio` xblox param, `VibevoiceEngine::tts` passthrough). Remaining:
+The plumbing is already wired (`--ref-audio` CLI flag, `refAudio` xblox param, `VibevoiceEngine::tts` passthrough). The published `mudler/vibevoice.cpp-models` bundle (2026-04-28) has no 1.5B GGUF, so `--ref-audio` stays unused. TTS uses `voice-en-Carter_man.gguf` or `voice-en-Emma.gguf`.
 
-- [ ] Download the 1.5B model (`bash scripts/download-vibevoice.sh --1.5b` — to be added)
-- [ ] Test `tanit-cli audio tts --provider vibevoice --model-id vibevoice-1.5B-*.gguf --ref-audio sample.wav`
-- [ ] Add `vibevoice-clone` mode to `test-vibevoice.mjs` (gated on 1.5B model)
+### ASR
 
-### ASR (speech-to-text — vibevoice-asr-7B)
+The published ASR file is `vibevoice-asr-q8_0.gguf` (~13 GB), fetched with `bash scripts/download-vibevoice.sh --asr`. Whisper remains the default speech-to-text path.
 
-`vv_capi_asr` requires a **separate 7B ASR model** (`vibevoice-asr-7b.gguf`), not the 1.5B TTS model. Given Whisper is already integrated and well-tested, **this is lower priority** — only worth pursuing if vibevoice-asr-7B quality is notably better on a target language.
-
-- [ ] Benchmark vibevoice-asr-7B vs whisper-large-v3 on the test set before deciding
+- [ ] Benchmark `vibevoice-asr-q8_0.gguf` against whisper-large-v3 before wiring `vv_capi_asr`
 - [ ] If proceeding: wire `vv_capi_asr` into `tanit-cli audio record --provider vibevoice`
 
 ### Settings / app integration
@@ -204,8 +200,8 @@ The plumbing is already wired (`--ref-audio` CLI flag, `refAudio` xblox param, `
 
 ### Testing
 
-- [ ] `tests/audio/test-vibevoice.sh --mode batch` → verify RTF < 1.0 consistently
-- [ ] `test-vibevoice.mjs --mode clone` — 1.5B voice cloning (gated on 1.5B model)
+- [ ] `npm run test:vibevoice:batch` — confirm warm RTF stays under 1.0
+- [ ] `npm run test:vibevoice` — single synthesis against `D:/models`
 
 ---
 
@@ -238,8 +234,8 @@ The plumbing is already wired (`--ref-audio` CLI flag, `refAudio` xblox param, `
 | `src/core/chat_settings_schema.cpp` | JSON serialisation of vibevoice settings fields |
 | `CMakeLists.txt` | `FEATURE_VIBEVOICE` build wiring for `pm-media`, `tanit`, `tanit-cli` |
 | `CMakePresets.json` | feature description + default ON |
-| `scripts/download-vibevoice.sh` | HuggingFace model downloader → `dist/models/` (add `--1.5b` flag TODO) |
-| `tests/audio/test-vibevoice.sh` | shell smoke / realtime TTS tests |
+| `scripts/download-vibevoice.sh` | HuggingFace model downloader → `D:/models` |
+| `package.json` `test:vibevoice` | `tests/orchestrator/test-vibevoice.mjs` single / batch / loop |
 | `tests/xblox/tts-vibevoice.xblox` | sample xblox flow (one-shot + cached loop) |
 | `tests/orchestrator/test-xblox-next.mjs` | `suiteAudio` — vibevoice single + loop × 2 assertions |
 | `tests/orchestrator/test-vibevoice.mjs` | standalone Node harness: batch / loop / single modes |
@@ -255,13 +251,12 @@ The plumbing is already wired (`--ref-audio` CLI flag, `refAudio` xblox param, `
 
 ## Examples
 
-# Once you download vibevoice-1.5B-*.gguf:
 tanit-cli audio tts \
   --provider vibevoice \
-  --model-id  dist/models/vibevoice-1.5B-q4.gguf \
-  --tokenizer dist/models/tokenizer.gguf \
-  --ref-audio sample-speaker.wav \            # ← any voice, ~5s 24kHz mono
-  --text "Hello in the cloned voice." \
-  --dst out.wav
+  --model-id  D:/models/vibevoice-realtime-0.5B-q8_0.gguf \
+  --tokenizer D:/models/tokenizer.gguf \
+  --voice-id  D:/models/voice-en-Emma.gguf \
+  --text "Hello from VibeVoice." \
+  --dst out.wav --no-play
 
 tanit-cli xblox run --log-level trace --src .\tests\xblox\tts-vibevoice.xblox
