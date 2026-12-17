@@ -7,6 +7,7 @@
 #endif
 #include "core/local_model_catalog.hpp"
 #include "core/pixlwiz_provider_models_cli.hpp"
+#include "core/tanit_request_auth.hpp"
 #include "lib/provider_oauth.hpp"
 #include "logging/logger.h"
 
@@ -208,6 +209,8 @@ bool resolve_agent_launch(const AgentLaunchSpec& spec,
     media::settings_schema::apply_custom_router_base(
         out.provider.router, out.provider.custom_base_url, out.provider.base_url,
         /*overwrite=*/spec.base_url.empty());
+    out.provider.use_tanit_login = !spec.dry_run_credentials && spec.api_key.empty()
+        && pm::tanit_auth::uses_login(out.provider.router, out.provider.base_url, out.provider.api_key);
 
     out.effective_runner = spec.runner;
     if (out.effective_runner.empty() && out.has_preset)

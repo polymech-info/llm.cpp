@@ -10,6 +10,28 @@
 namespace polymech {
 namespace kbot {
 
+// Only the host knows whether a key belongs to a renewable session.
+struct RequestBearer {
+    bool (*read)(std::string&, std::string&) = nullptr;
+    bool (*rejected)(const std::string&, std::string&) = nullptr;
+
+    std::string acquire(const std::string& fixed_key) const {
+        if (!read)
+            return fixed_key;
+        std::string token, err;
+        if (!read(token, err))
+            return {}; // Never fall back to a logged-out or expired credential.
+        return token;
+    }
+
+    void observe(long status, const std::string& sent) const {
+        if (status == 401 && rejected && !sent.empty()) {
+            std::string err;
+            rejected(sent, err);
+        }
+    }
+};
+
 struct KBotOptions {
     std::string path = ".";
     std::string prompt;
@@ -56,6 +78,7 @@ struct KBotOptions {
     // Internal 
     std::string job_id;
     std::shared_ptr<std::atomic<bool>> cancel_token;
+    RequestBearer request_bearer;
 };
 
 struct KBotRunOptions {

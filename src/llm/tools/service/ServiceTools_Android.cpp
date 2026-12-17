@@ -79,6 +79,13 @@ bool pm_zitadel_oauth_read_access_token(std::string& token_out, std::string& err
   return pm::android::oauth_api_bearer(profile, token_out, err);
 }
 
+bool pm_zitadel_oauth_report_rejected(const std::string& rejected_bearer, std::string& err)
+{
+  const std::string profile =
+      media::path::path_to_utf8(media::portable_settings::settings_pixelwiz_profile_dir());
+  return pm::android::oauth_report_rejected(profile, rejected_bearer, err);
+}
+
 bool pm_zitadel_oauth_read_app_user_id(std::string& uuid_out, std::string& err)
 {
   nlohmann::json bundle;

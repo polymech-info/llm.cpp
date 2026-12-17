@@ -328,7 +328,8 @@ void warmup_llm_http_async()
 }
 
 LLMClient::LLMClient(const KBotOptions& opts)
-    : api_key_(opts.api_key),
+    : fixed_key_(opts.api_key),
+      request_bearer_(opts.request_bearer),
       model_(opts.model),
       router_(opts.router),
       llm_timeout_ms_(opts.llm_timeout_ms),
@@ -372,13 +373,14 @@ LLMClient::~LLMClient() = default;
 LLMResponse LLMClient::execute_chat(const std::string& prompt) {
     LLMResponse res;
     
-    logger::debug("LLMClient::execute_chat: Starting. api_key length: " + std::to_string(api_key_.length()));
-    if (api_key_.empty()) {
+    const auto api_key = request_bearer_.acquire(fixed_key_);
+    logger::debug("LLMClient::execute_chat: Starting. api_key length: " + std::to_string(api_key.length()));
+    if (api_key.empty()) {
         res.success = false;
         res.error = "API Key is empty.";
         return res;
     }
-    if (chatgpt_plan_token(api_key_)) {
+    if (chatgpt_plan_token(api_key)) {
         std::vector<ChatMessage> messages;
         messages.push_back({"user", prompt, {}, nlohmann::json()});
         return execute_chat_messages(messages);
@@ -389,7 +391,7 @@ LLMResponse LLMClient::execute_chat(const std::string& prompt) {
     liboai::OpenAI oai_impl(base_url_.empty() ? "https://api.openai.com/v1" : base_url_);
 
     logger::debug("LLMClient::execute_chat: Setting API Key");
-    bool success = apply_openai_auth(oai_impl, api_key_);
+    bool success = apply_openai_auth(oai_impl, api_key);
     if (!success) {
         res.success = false;
         res.error = "Failed to set API Key in liboai.";
@@ -483,6 +485,10 @@ LLMResponse LLMClient::execute_chat(const std::string& prompt) {
         }
 
     } catch (std::exception& e) {
+        if (const auto* api = dynamic_cast<const liboai::exception::OpenAIException*>(&e)) {
+            res.http_status = api->HttpStatusCode();
+            request_bearer_.observe(res.http_status, api_key);
+        }
         logger::error("LLMClient::execute_chat: Exception caught: " + std::string(e.what()));
         res.success = false;
         res.error = e.what();
@@ -723,7 +729,8 @@ LLMResponse LLMClient::execute_chat_messages(
         res.error = "router=llama must use built-in llama.cpp inference (not kbot HTTP client)";
         return res;
     }
-    if (api_key_.empty()) {
+    const auto api_key = request_bearer_.acquire(fixed_key_);
+    if (api_key.empty()) {
         res.success = false;
         res.error = "API Key is empty.";
         return res;
@@ -735,7 +742,7 @@ LLMResponse LLMClient::execute_chat_messages(
     }
     {
         const int n_tools = tools.is_array() ? static_cast<int>(tools.size()) : 0;
-        const bool plan = chatgpt_plan_token(api_key_);
+        const bool plan = chatgpt_plan_token(api_key);
         android_llm_line(std::string("chat request model=") + (model_.empty() ? "gpt-4o" : model_)
                          + " tools=" + std::to_string(n_tools)
                          + " plan=" + (plan ? "1" : "0")
@@ -746,7 +753,7 @@ LLMResponse LLMClient::execute_chat_messages(
 
     std::lock_guard<std::mutex> http_lk(liboai_http_mu());
     liboai::OpenAI oai_impl(base_url_.empty() ? "https://api.openai.com/v1" : base_url_);
-    if (!apply_openai_auth(oai_impl, api_key_)) {
+    if (!apply_openai_auth(oai_impl, api_key)) {
         res.success = false;
         res.error = "Failed to set API Key in liboai.";
         return res;
@@ -766,7 +773,7 @@ LLMResponse LLMClient::execute_chat_messages(
                  + " tools=" + std::to_string(n_tools)
                  + " router=" + (router_.empty() ? "?" : router_)
                  + " timeout_ms=" + std::to_string(llm_timeout_ms_)
-                 + openai_auth_trace(api_key_)
+                 + openai_auth_trace(api_key)
                  + (on_text_delta ? " stream=true" : " stream=false")
                  + (reasoning_effort ? " reasoning_effort=" + *reasoning_effort : ""));
     // Debug: log tool names so schema errors are traceable.
@@ -1022,6 +1029,11 @@ LLMResponse LLMClient::execute_chat_messages(
             if (!meta.empty()) res.provider_meta_json = meta.dump();
         } catch (...) {}
     } catch (const std::exception& e) {
+        const auto* api = dynamic_cast<const liboai::exception::OpenAIException*>(&e);
+        if (api) {
+            res.http_status = api->HttpStatusCode();
+            request_bearer_.observe(res.http_status, api_key);
+        }
         const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                      std::chrono::steady_clock::now() - t_start).count();
         const std::string what = e.what();
@@ -1046,7 +1058,7 @@ LLMResponse LLMClient::execute_chat_messages(
                 || active_llm_cancel_requested()) {
             res.cancelled = true;
             res.error = "Chat Completions request cancelled";
-        } else if (const auto* api = dynamic_cast<const liboai::exception::OpenAIException*>(&e)) {
+        } else if (api) {
             std::string body = api->ResponseBody();
             if (body.empty())
                 body = stream_acc.raw;
@@ -1484,7 +1496,8 @@ LLMResponse LLMClient::execute_responses(
 {
     LLMResponse res;
 
-    if (api_key_.empty()) {
+    const auto api_key = request_bearer_.acquire(fixed_key_);
+    if (api_key.empty()) {
         res.success = false;
         res.error = "API Key is empty.";
         return res;
@@ -1495,13 +1508,13 @@ LLMResponse LLMClient::execute_responses(
         return res;
     }
     // Plan tokens are rejected unless the body is streamed.
-    if (chatgpt_plan_token(api_key_))
+    if (chatgpt_plan_token(api_key))
         return execute_responses_stream(messages, tools, tool_choice, {});
 
     std::lock_guard<std::mutex> http_lk(liboai_http_mu());
     const std::string eff_base = base_url_.empty() ? "https://api.openai.com/v1" : base_url_;
     liboai::OpenAI oai_impl(eff_base);
-    if (!apply_openai_auth(oai_impl, api_key_)) {
+    if (!apply_openai_auth(oai_impl, api_key)) {
         res.success = false;
         res.error = "Failed to set API Key in liboai.";
         return res;
@@ -1568,7 +1581,7 @@ LLMResponse LLMClient::execute_responses(
     }
 
     bool use_stateful = !previous_response_id.empty();
-    const bool plan_token = chatgpt_plan_token(api_key_);
+    const bool plan_token = chatgpt_plan_token(api_key);
     if (plan_token)
         use_stateful = false;
     if (use_stateful && no_responses_storage) {
@@ -1853,6 +1866,8 @@ LLMResponse LLMClient::execute_responses(
         } catch (...) {}
 
     } catch (const liboai::exception::OpenAIException& e) {
+        res.http_status = e.HttpStatusCode();
+        request_bearer_.observe(res.http_status, api_key);
         const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                      std::chrono::steady_clock::now() - t_start).count();
         const std::string what = e.what();
@@ -1949,7 +1964,8 @@ LLMResponse LLMClient::execute_responses_stream(
 {
     LLMResponse res;
 
-    if (api_key_.empty()) {
+    const auto api_key = request_bearer_.acquire(fixed_key_);
+    if (api_key.empty()) {
         res.success = false;
         res.error = "API Key is empty.";
         return res;
@@ -1963,7 +1979,7 @@ LLMResponse LLMClient::execute_responses_stream(
     std::lock_guard<std::mutex> http_lk(liboai_http_mu());
     const std::string eff_base = base_url_.empty() ? "https://api.openai.com/v1" : base_url_;
     liboai::OpenAI oai_impl(eff_base);
-    if (!apply_openai_auth(oai_impl, api_key_)) {
+    if (!apply_openai_auth(oai_impl, api_key)) {
         res.success = false;
         res.error = "Failed to set API Key in liboai.";
         return res;
@@ -2012,7 +2028,7 @@ LLMResponse LLMClient::execute_responses_stream(
     }
 
     bool use_stateful = !previous_response_id.empty();
-    const bool plan_token = chatgpt_plan_token(api_key_);
+    const bool plan_token = chatgpt_plan_token(api_key);
     if (plan_token)
         use_stateful = false;
     if (use_stateful && no_responses_storage) {
@@ -2366,6 +2382,8 @@ LLMResponse LLMClient::execute_responses_stream(
                         : " reasoning_chars=" + std::to_string(res.reasoning_text.size())
                           + " reasoning_deltas=" + std::to_string(reasoning_delta_count)));
     } catch (const liboai::exception::OpenAIException& e) {
+        res.http_status = e.HttpStatusCode();
+        request_bearer_.observe(res.http_status, api_key);
         const std::string what = e.what();
         if (!stream_error.empty()) {
             res.success = false;
@@ -2423,7 +2441,8 @@ LLMResponse LLMClient::execute_realtime_text(
     res.error = "execute_realtime_text: FEATURE_REALTIME is disabled in this build";
     return res;
 #else
-    if (api_key_.empty()) {
+    const auto api_key = request_bearer_.acquire(fixed_key_);
+    if (api_key.empty()) {
         res.success = false;
         res.error = "API Key is empty.";
         return res;
@@ -2447,7 +2466,7 @@ LLMResponse LLMClient::execute_realtime_text(
     }
 
     struct curl_slist* hdrs = nullptr;
-    hdrs = curl_slist_append(hdrs, ("Authorization: Bearer " + api_key_).c_str());
+    hdrs = curl_slist_append(hdrs, ("Authorization: Bearer " + api_key).c_str());
     // LiteLLM also accepts x-litellm-api-key (alias), but Bearer works for both.
     curl_easy_setopt(c, CURLOPT_URL, ws_url.c_str());
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
@@ -2460,6 +2479,10 @@ LLMResponse LLMClient::execute_realtime_text(
     const auto t_start = std::chrono::steady_clock::now();
     CURLcode rc = curl_easy_perform(c);
     if (rc != CURLE_OK) {
+        long status = 0;
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+        res.http_status = status;
+        request_bearer_.observe(status, api_key);
         res.success = false;
         res.error = std::string("Realtime connect failed: ") + curl_easy_strerror(rc);
         curl_slist_free_all(hdrs);

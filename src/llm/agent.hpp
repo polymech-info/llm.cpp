@@ -378,6 +378,8 @@ struct ProviderSettings {
     bool        ai_consent_review = false;
     std::string ai_consent_router;
     std::string ai_consent_model;
+    // Credential provenance, not inferred from the router name (LAN also uses "tanit").
+    bool use_tanit_login = false;
 };
 
 struct Event {

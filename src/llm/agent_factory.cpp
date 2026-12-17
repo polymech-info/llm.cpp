@@ -1,4 +1,5 @@
 #include "agent_factory.hpp"
+#include "core/tanit_request_auth.hpp"
 #include "json/json_utils.hpp"
 #if defined(FEATURE_OFFICE_LLM_TOOLS) && FEATURE_OFFICE_LLM_TOOLS
 #  include "office_edit.h"
@@ -1461,6 +1462,7 @@ Result Agent::run(const Turn&             turn,
             review_provider.router = provider.ai_consent_router;
             review_provider.base_url.clear();
             review_provider.api_key.clear();
+            review_provider.use_tanit_login = false;
         }
         review_provider.model = provider.ai_consent_model;
         media::settings_schema::apply_custom_router_base(
@@ -1612,6 +1614,9 @@ Result Agent::run(const Turn&             turn,
     opts.router         = provider.router;
     opts.base_url       = provider.base_url;
     opts.api_key        = provider.api_key;
+    if (provider.use_tanit_login && (opts.router == "tanit" || opts.router == "pixlwiz")
+        && pm::tanit_auth::router_base(opts.base_url))
+        opts.request_bearer = {pm_zitadel_oauth_read_access_token, pm_zitadel_oauth_report_rejected};
     opts.model          = provider.model;
     opts.llm_timeout_ms = provider.timeout_ms;
     opts.cancel_check   = interrupted;

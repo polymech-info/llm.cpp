@@ -27,6 +27,7 @@
 #include "core/settings_runtime.hpp"
 #include "core/chat_settings_schema.hpp"
 #include "core/pixlwiz_provider_models_cli.hpp"
+#include "core/tanit_request_auth.hpp"
 #include "ui_defaults.hpp"
 #include "string/string_sanitizers.hpp"
 #include "string/string_utils.hpp"
@@ -1601,6 +1602,12 @@ void apply_planner_tool_selection(Turn& turn, const ProviderSettings& provider)
     opts.router = planner_router;
     opts.base_url = planner_base_url;
     opts.api_key = planner_api_key;
+    const bool use_login = planner_router == provider.router
+        ? provider.use_tanit_login
+        : pm::tanit_auth::uses_login(planner_router, planner_base_url, planner_api_key);
+    if (use_login && (opts.router == "tanit" || opts.router == "pixlwiz")
+        && pm::tanit_auth::router_base(opts.base_url))
+        opts.request_bearer = {pm_zitadel_oauth_read_access_token, pm_zitadel_oauth_report_rejected};
     opts.model = planner_model;
     opts.llm_timeout_ms = provider.timeout_ms;
 

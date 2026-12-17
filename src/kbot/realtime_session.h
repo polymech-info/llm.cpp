@@ -53,6 +53,7 @@ public:
         int    input_rate   = 24000;// sample rate of PCM we send (OpenAI pcm16 == 24k)
         int    output_rate  = 24000;// sample rate of PCM the model returns
         int    connect_timeout_ms = 15000;
+        RequestBearer request_bearer;
     };
 
     struct Callbacks {

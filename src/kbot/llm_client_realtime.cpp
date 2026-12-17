@@ -258,10 +258,16 @@ bool RealtimeSession::open(const Config& cfg, Callbacks cb, std::string& err) {
                  + " out_rate=" + std::to_string(cfg.output_rate)
                  + " tools=" + std::to_string(cfg.tools.is_array() ? cfg.tools.size() : 0));
     */
+    const auto bearer = cfg.request_bearer.acquire(cfg.api_key);
+    if (cfg.request_bearer.read && bearer.empty()) {
+        err = "Realtime sign-in is unavailable";
+        m_->emit_error(err);
+        return false;
+    }
     m_->curl = curl_easy_init();
     if (!m_->curl) { err = "curl_easy_init failed"; m_->emit_error(err); return false; }
 
-    m_->hdrs = curl_slist_append(m_->hdrs, ("Authorization: Bearer " + cfg.api_key).c_str());
+    m_->hdrs = curl_slist_append(m_->hdrs, ("Authorization: Bearer " + bearer).c_str());
     // NOTE: do NOT send "OpenAI-Beta: realtime=v1" — that header opts into the legacy
     // beta wire shape, which OpenAI now rejects with `beta_api_shape_disabled`. The GA
     // endpoint (/v1/realtime) is selected by simply omitting the header.
@@ -278,6 +284,7 @@ bool RealtimeSession::open(const Config& cfg, Callbacks cb, std::string& err) {
     if (rc != CURLE_OK) {
         long http_code = 0;
         curl_easy_getinfo(m_->curl, CURLINFO_RESPONSE_CODE, &http_code);
+        cfg.request_bearer.observe(http_code, bearer);
         const bool is_auth = (http_code == 401 || http_code == 403);
         const bool is_net  = !is_auth && (
             rc == CURLE_COULDNT_RESOLVE_HOST  ||

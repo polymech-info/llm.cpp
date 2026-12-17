@@ -6,6 +6,8 @@
 #include "llm/llm_constants.hpp"
 
 #include "cms/pm_cms_download.hpp"
+#include "cms/cms_request.hpp"
+#include "cms/cms_vfs_delete.hpp"
 #include "cms/pm_cms_detail.hpp"
 #include "cms/pm_cms_list.hpp"
 #include "cms/pm_cms_search.hpp"
@@ -329,6 +331,7 @@ ExecuteResult do_service_page_create(const nlohmann::json& args)
     pm::cms::MarkdownPageOptions opt = build_create_options(args);
     const pm::cms::CreateMarkdownPageResult r
         = pm::cms::create_markdown_page_from_file(ctx.base, ctx.bearer, md_path, std::move(opt), cms_log());
+    pm::cms::observe_response(ctx, r);
 
     if (temp) {
         std::error_code ec;
@@ -369,6 +372,7 @@ ExecuteResult do_service_page_update(const nlohmann::json& args)
 
     const pm::cms::CreateMarkdownPageResult r
         = pm::cms::update_markdown_page_from_file(ctx.base, ctx.bearer, md_path, std::move(opt), cms_log());
+    pm::cms::observe_response(ctx, r);
 
     if (temp) {
         std::error_code ec;
@@ -399,6 +403,7 @@ ExecuteResult do_service_page_list(const nlohmann::json& args)
 
     const std::string user_id = arg_string_or(args, "user_id", "");
     const auto        r       = pm::cms::list_user_pages(ctx.base, ctx.bearer, user_id, cms_log());
+    pm::cms::observe_response(ctx, r);
     if (!r.ok)
         return fatal("service_page_list: " + r.err);
     return simple_ok(r.json);
@@ -498,6 +503,7 @@ ExecuteResult do_service_page_get(const nlohmann::json& args)
     } else {
         r = pm::cms::get_page_detail_by_id(ctx.base, ctx.bearer, *page_id, lang, cms_log());
     }
+    pm::cms::observe_response(ctx, r);
     if (!r.ok)
         return fatal("service_page_get: " + r.err);
 
@@ -571,6 +577,7 @@ ExecuteResult do_service_files_list(const nlohmann::json& args)
     const std::string mount = arg_string_or(args, "mount", "home");
     const std::string path  = arg_string_or(args, "path", "");
     const auto        r     = pm::cms::list_vfs_files(ctx.base, ctx.bearer, mount, path, true, cms_log());
+    pm::cms::observe_response(ctx, r);
     if (!r.ok)
         return fatal("service_files_list: " + r.err);
     return simple_ok(r.json);
@@ -667,6 +674,7 @@ ExecuteResult do_service_files_get(const nlohmann::json& args)
 
         const pm::cms::VfsDownloadResult dr = pm::cms::download_vfs_file_to_path(
             ctx.base, mount, *remote_path, media::path::path_from_utf8(out_abs), std::move(dlopts));
+        pm::cms::observe_response(ctx, dr);
         if (!dr.ok)
             return fatal("service_files_get: " + dr.err);
 
@@ -680,6 +688,7 @@ ExecuteResult do_service_files_get(const nlohmann::json& args)
 
     const pm::cms::CmsRawContentResult raw
         = pm::cms::read_vfs_file_raw(ctx.base, ctx.bearer, mount, *remote_path, cms_log());
+    pm::cms::observe_response(ctx, raw);
     if (!raw.ok)
         return fatal("service_files_get: " + raw.err);
 
@@ -726,6 +735,10 @@ nlohmann::json upload_one(const ServiceCtx& ctx, const std::string& abs, const s
         const size_t slash = remote.find_last_of('/');
         const std::string parent = slash == std::string::npos ? std::string() : remote.substr(0, slash);
         const auto listing = pm::cms::list_vfs_files(ctx.base, ctx.bearer, mount, parent, false, cms_log());
+        if (listing.http_status == 401) {
+            pm::cms::observe_response(ctx, listing);
+            return nlohmann::json{{"ok", false}, {"local_path", abs}, {"vfs_path", remote}, {"error", listing.err}};
+        }
         bool exists = false;
         std::int64_t remote_ms = 0;
         if (listing.ok) {
@@ -751,6 +764,7 @@ nlohmann::json upload_one(const ServiceCtx& ctx, const std::string& abs, const s
 
     const pm::cms::VfsUploadResult r
         = pm::cms::upload_vfs_file(ctx.base, ctx.bearer, media::path::path_from_utf8(abs), mount, remote, cms_log());
+    pm::cms::observe_response(ctx, r);
     if (!r.ok)
         return nlohmann::json{{"ok", false}, {"local_path", abs}, {"vfs_path", remote}, {"error", r.err}};
 
@@ -805,6 +819,7 @@ ExecuteResult do_service_files_upload(const nlohmann::json& args)
             remote = join_vfs_remote(remote_dir, remote);
         const pm::cms::VfsUploadResult r = pm::cms::upload_vfs_bytes(
             ctx.base, ctx.bearer, content->data(), content->size(), mount, remote, cms_log());
+        pm::cms::observe_response(ctx, r);
         if (!r.ok)
             return fatal("service_files_upload: " + r.err);
         append_cms_history_best_effort({{"kind", "file-upload"},
@@ -925,7 +940,8 @@ ExecuteResult do_service_files_delete(const nlohmann::json& args)
     nlohmann::json rows = nlohmann::json::array();
     int deleted = 0;
     for (const auto& p : paths) {
-        const pm::cms::CmsDeleteResult r = pm::cms::delete_vfs_path(ctx.base, ctx.bearer, mount, p, cms_log());
+        const auto r = pm::cms::delete_vfs_with_header(ctx.base, ctx.bearer, mount, p, cms_log());
+        pm::cms::observe_response(ctx, r);
         nlohmann::json row{{"path", p}, {"deleted", r.ok}};
         if (r.ok)
             ++deleted;
@@ -960,6 +976,10 @@ ExecuteResult do_service_files_link(const nlohmann::json& args)
     const size_t slash = path.find_last_of('/');
     const std::string parent = slash == std::string::npos ? std::string() : path.substr(0, slash);
     const auto listing = pm::cms::list_vfs_files(ctx.base, ctx.bearer, mount, parent, false, cms_log());
+    if (listing.http_status == 401) {
+        pm::cms::observe_response(ctx, listing);
+        return fatal("service_files_link: " + listing.err);
+    }
     const pm::cms::VfsListEntry* found = nullptr;
     std::vector<pm::cms::VfsListEntry> entries;
     if (listing.ok) {
@@ -1011,6 +1031,7 @@ ExecuteResult do_service_search(const nlohmann::json& args)
     opts.visibility_filter = vis.value_or("");
 
     const auto r = pm::cms::search_content(ctx.base, ctx.bearer, std::move(opts), cms_log());
+    pm::cms::observe_response(ctx, r);
     if (!r.ok)
         return fatal("service_search: " + r.err);
     return simple_ok(r.json);

@@ -61,6 +61,7 @@ bool VoiceAgent::init(Options opt, Hooks hooks, std::string& err)
     }
     cfg_.base_url = rt_prov_.base_url;
     cfg_.api_key  = rt_prov_.api_key;
+    cfg_.use_tanit_login = rt_prov_.use_tanit_login;
     cfg_.model    = rt_prov_.model;
     cfg_.mic_send_enabled = opt.mic_send_enabled;
     cfg_.speaker_send_enabled = opt.speaker_send_enabled;

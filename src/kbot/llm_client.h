@@ -96,6 +96,8 @@ struct LLMResponse {
      * tool results; the full history and tool schemas are cached server-side.
      */
     std::string response_id;
+    /** HTTP status from a failed provider call. 0 when the transport did not report one. */
+    long http_status = 0;
 };
 
 /** Process-once DNS/TLS warmup so the first chat POST can reuse libcurl's share. */
@@ -205,7 +207,8 @@ public:
     );
 
 private:
-    std::string api_key_;
+    std::string fixed_key_;
+    RequestBearer request_bearer_;
     std::string model_;
     std::string router_;
     std::string base_url_;
