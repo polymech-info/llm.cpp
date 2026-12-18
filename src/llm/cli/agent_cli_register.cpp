@@ -391,6 +391,15 @@ void pm_image_register_llm(CLI::App& app, PmImageCliState& s) {
         "Optional session id used when --multi-turn is enabled (allows continuity across CLI invocations).")
         ->group("Session");
     s.llm_agent_cmd->add_option(
+        "--history-policy", s.ag_history_policy,
+        "auto (default): use a usable --seed-file, otherwise the session's own recent turns. "
+        "client: the seed file owns history, and an empty or unusable seed stays empty.")
+        ->group("Session");
+    s.llm_agent_cmd->add_option(
+        "--seed-file", s.ag_seed_file,
+        "JSON array of {role,content} messages inserted before the live prompt.")
+        ->group("Session");
+    s.llm_agent_cmd->add_option(
         "--load-snapshot", s.ag_load_snapshot,
         "P12: Load a named snapshot before the agent run. Merges the snapshot's memory_state / recent_events "
         "into the session context so the agent starts with that knowledge baseline. "

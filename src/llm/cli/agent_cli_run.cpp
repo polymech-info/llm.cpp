@@ -390,6 +390,23 @@ int pm_image_cmd_llm_agent(CLI::App& app, PmImageCliState& st,
 
     media::llm::agent::Turn turn;
     turn.user_prompt = st.ag_prompt;
+    if (st.ag_history_policy == "client" || st.ag_history_policy == "client_only")
+        turn.chat_history_policy = media::llm::agent::Turn::ChatHistoryPolicy::ClientOnly;
+    if (!st.ag_seed_file.empty()) {
+        std::ifstream seed_in(media::path::path_from_utf8(st.ag_seed_file), std::ios::binary);
+        if (!seed_in) {
+            std::cerr << "llm agent: cannot read --seed-file\n";
+            return 1;
+        }
+        std::ostringstream seed_buf;
+        seed_buf << seed_in.rdbuf();
+        const auto seed = nlohmann::json::parse(seed_buf.str(), nullptr, false);
+        if (!seed.is_array()) {
+            std::cerr << "llm agent: --seed-file must be a JSON array\n";
+            return 1;
+        }
+        turn.seed_chat_messages = seed;
+    }
     turn.selection   = st.ag_paths;
     turn.folder_hint = folder_context;
     turn.structured_memory_features = resolve_structured_memory_features(turn.structured_memory_features, st);

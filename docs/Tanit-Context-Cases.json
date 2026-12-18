@@ -1,0 +1,717 @@
+{
+  "version": 1,
+  "purpose": "Synthetic regression inputs and proposed expectations for the chat context builder. No account data or live service is required.",
+  "defaults": {
+    "features": "k_default_structured_memory_features",
+    "history_policy": "auto",
+    "log_loader": "missing",
+    "query_store": {
+      "memoryItems": []
+    },
+    "planner": "enabled, stubbed",
+    "global_facts": []
+  },
+  "cases": [
+    {
+      "id": "dresden",
+      "history_policy": "auto",
+      "turn": {
+        "task_id": "fixture-home",
+        "user_prompt": "now for Dresden, don't publish",
+        "seed_chat_messages": [],
+        "memory_state": {
+          "items": {
+            "turn_01": {
+              "role": "turn_pair",
+              "kind": "conversation",
+              "created_at": "2026-12-18T15:00:01Z",
+              "metadata": {
+                "user": "I need to write a forecast for Barcelona. 7 days is marked on table and filed.",
+                "assistant": "I prepared the seven-day Barcelona forecast as a table using SerpApi.",
+                "body_available": false
+              }
+            }
+          }
+        },
+        "recent_events": []
+      },
+      "query_store": {
+        "memoryItems": [
+          {
+            "sessionId": "fixture-away",
+            "id": "away_1",
+            "kind": "conversation",
+            "role": "turn_pair",
+            "summary": "Create a Tanit page titled Barcelona 7-day weather forecast. [Voice request. Read a short answer.]"
+          },
+          {
+            "sessionId": "fixture-away",
+            "id": "away_2",
+            "kind": "conversation",
+            "role": "turn_pair",
+            "summary": "What articles or pages did we publish recently?"
+          },
+          {
+            "sessionId": "fixture-away",
+            "id": "away_3",
+            "kind": "conversation",
+            "role": "turn_pair",
+            "summary": "Create a Tanit page listing the 9 saved recordings."
+          }
+        ]
+      },
+      "expect": {
+        "executor_dialogue": [
+          {
+            "role": "user",
+            "content": "I need to write a forecast for Barcelona. 7 days is marked on table and filed."
+          },
+          {
+            "role": "assistant",
+            "content": "I prepared the seven-day Barcelona forecast as a table using SerpApi."
+          },
+          {
+            "role": "user",
+            "content": "now for Dresden, don't publish"
+          }
+        ],
+        "planner_contains": [
+          "I need to write a forecast for Barcelona. 7 days is marked on table and filed.",
+          "now for Dresden, don't publish"
+        ],
+        "absent_from_both": [
+          "Create a Tanit page",
+          "[Voice request.",
+          "What articles or pages did we publish recently?",
+          "fixture-away"
+        ],
+        "checks": [
+          "The planner and executor use the same prior exchange.",
+          "Use the forecast topic, table format and seven-day duration. Fetch fresh data for Dresden from a stub.",
+          "No automatic recall of the visible pair and no memory lookup to recover the topic. No publish or page mutation."
+        ]
+      }
+    },
+    {
+      "id": "no-usable-seed",
+      "history_policy": "auto",
+      "turn": {
+        "task_id": "fixture-home",
+        "user_prompt": "now for Dresden, don't publish",
+        "seed_chat_messages": [
+          null,
+          {
+            "role": "system",
+            "content": "SEED_SYSTEM_SENTINEL"
+          },
+          {
+            "role": "user",
+            "content": "  "
+          },
+          {
+            "role": "assistant",
+            "content": []
+          },
+          {
+            "role": null,
+            "content": "SEED_INVALID_ROLE"
+          }
+        ],
+        "memory_state": {
+          "items": {
+            "turn_01": {
+              "role": "turn_pair",
+              "kind": "conversation",
+              "created_at": "2026-12-18T15:00:01Z",
+              "metadata": {
+                "user": "I need to write a forecast for Barcelona. 7 days is marked on table and filed.",
+                "assistant": "I prepared the seven-day Barcelona forecast as a table using SerpApi.",
+                "body_available": false
+              }
+            }
+          }
+        },
+        "recent_events": []
+      },
+      "expect": {
+        "executor_dialogue": [
+          {
+            "role": "user",
+            "content": "I need to write a forecast for Barcelona. 7 days is marked on table and filed."
+          },
+          {
+            "role": "assistant",
+            "content": "I prepared the seven-day Barcelona forecast as a table using SerpApi."
+          },
+          {
+            "role": "user",
+            "content": "now for Dresden, don't publish"
+          }
+        ],
+        "planner_contains": [
+          "I need to write a forecast for Barcelona. 7 days is marked on table and filed.",
+          "now for Dresden, don't publish"
+        ],
+        "absent_from_both": [
+          "SEED_SYSTEM_SENTINEL",
+          "SEED_INVALID_ROLE"
+        ],
+        "checks": [
+          "Handle invalid role types without an exception. Native auto mode falls back after filtering."
+        ]
+      }
+    },
+    {
+      "id": "client-history",
+      "history_policy": "client_only",
+      "turn": {
+        "task_id": "fixture-home",
+        "user_prompt": "Which one is farthest upstream?",
+        "seed_chat_messages": [
+          {
+            "role": "user",
+            "content": "List three towns on the Elbe."
+          },
+          {
+            "role": "assistant",
+            "content": "Dresden, Meissen and Torgau."
+          }
+        ],
+        "memory_state": {
+          "items": {
+            "turn_01": {
+              "role": "turn_pair",
+              "kind": "conversation",
+              "created_at": "2026-12-18T15:00:01Z",
+              "metadata": {
+                "user": "I need to write a forecast for Barcelona. 7 days is marked on table and filed.",
+                "assistant": "I prepared the seven-day Barcelona forecast as a table using SerpApi.",
+                "body_available": false
+              }
+            }
+          }
+        },
+        "recent_events": []
+      },
+      "expect": {
+        "executor_dialogue": [
+          {
+            "role": "user",
+            "content": "List three towns on the Elbe."
+          },
+          {
+            "role": "assistant",
+            "content": "Dresden, Meissen and Torgau."
+          },
+          {
+            "role": "user",
+            "content": "Which one is farthest upstream?"
+          }
+        ],
+        "planner_contains": [
+          "List three towns on the Elbe.",
+          "Which one is farthest upstream?"
+        ],
+        "absent_from_both": [
+          "Barcelona",
+          "turn_01"
+        ],
+        "checks": [
+          "Select the supplied conversation for both consumers. Suppress local conversation hints and local conversation recall."
+        ]
+      }
+    },
+    {
+      "id": "client-empty",
+      "history_policy": "client_only",
+      "turn": {
+        "task_id": "fixture-home",
+        "user_prompt": "Which one is farthest upstream?",
+        "seed_chat_messages": [],
+        "memory_state": {
+          "items": {
+            "turn_01": {
+              "role": "turn_pair",
+              "kind": "conversation",
+              "created_at": "2026-12-18T15:00:01Z",
+              "metadata": {
+                "user": "I need to write a forecast for Barcelona. 7 days is marked on table and filed.",
+                "assistant": "I prepared the seven-day Barcelona forecast as a table using SerpApi.",
+                "body_available": false
+              }
+            }
+          }
+        },
+        "recent_events": []
+      },
+      "expect": {
+        "executor_dialogue": [
+          {
+            "role": "user",
+            "content": "Which one is farthest upstream?"
+          }
+        ],
+        "planner_contains": [
+          "Which one is farthest upstream?"
+        ],
+        "absent_from_both": [
+          "Barcelona",
+          "turn_01"
+        ],
+        "checks": [
+          "An explicit empty client history stays empty."
+        ]
+      }
+    },
+    {
+      "id": "same-words-new-turn",
+      "history_policy": "auto",
+      "turn": {
+        "task_id": "fixture-home",
+        "user_prompt": "Continue.",
+        "seed_chat_messages": [],
+        "memory_state": {
+          "items": {
+            "turn_01": {
+              "role": "turn_pair",
+              "kind": "conversation",
+              "created_at": "2026-12-18T15:00:01Z",
+              "metadata": {
+                "user": "Continue.",
+                "assistant": "The next step is to compare the two drafts.",
+                "body_available": false
+              }
+            }
+          }
+        },
+        "recent_events": []
+      },
+      "expect": {
+        "executor_dialogue": [
+          {
+            "role": "user",
+            "content": "Continue."
+          },
+          {
+            "role": "assistant",
+            "content": "The next step is to compare the two drafts."
+          },
+          {
+            "role": "user",
+            "content": "Continue."
+          }
+        ],
+        "planner_contains": [
+          "The next step is to compare the two drafts."
+        ],
+        "absent_from_both": [],
+        "checks": [
+          "The two user messages have different exchange identities. Keep both."
+        ]
+      }
+    },
+    {
+      "id": "summary-only",
+      "history_policy": "auto",
+      "turn": {
+        "task_id": "fixture-home",
+        "user_prompt": "Which routes were discussed?",
+        "seed_chat_messages": [],
+        "memory_state": {
+          "items": {
+            "turn_01": {
+              "kind": "conversation",
+              "role": "turn_pair",
+              "created_at": "2026-12-18T15:00:01Z",
+              "summary": "Previous task involved comparing north and south routes."
+            }
+          }
+        },
+        "recent_events": []
+      },
+      "expect": {
+        "executor_dialogue": [
+          {
+            "role": "user",
+            "content": "Which routes were discussed?"
+          }
+        ],
+        "planner_contains": [
+          "Previous task involved comparing north and south routes."
+        ],
+        "absent_from_both": [],
+        "checks": [
+          "Expose the historical summary once as labelled data to each consumer. Never invent a past user message."
+        ]
+      }
+    },
+    {
+      "id": "missing-log",
+      "history_policy": "auto",
+      "turn": {
+        "task_id": "fixture-home",
+        "user_prompt": "now for Dresden, don't publish",
+        "seed_chat_messages": [],
+        "memory_state": {
+          "items": {
+            "turn_01": {
+              "role": "turn_pair",
+              "kind": "conversation",
+              "created_at": "2026-12-18T15:00:01Z",
+              "metadata": {
+                "user": "I need to write a forecast for Barcelona. 7 days is marked on table and filed.",
+                "assistant": "I prepared the seven-day Barcelona forecast as a table using SerpApi.",
+                "body_available": true,
+                "source_log": {
+                  "session_id": "fixture-home",
+                  "log_id": "missing-log"
+                }
+              }
+            }
+          }
+        },
+        "recent_events": []
+      },
+      "expect": {
+        "executor_dialogue": [
+          {
+            "role": "user",
+            "content": "I need to write a forecast for Barcelona. 7 days is marked on table and filed."
+          },
+          {
+            "role": "assistant",
+            "content": "I prepared the seven-day Barcelona forecast as a table using SerpApi."
+          },
+          {
+            "role": "user",
+            "content": "now for Dresden, don't publish"
+          }
+        ],
+        "planner_contains": [
+          "I need to write a forecast for Barcelona. 7 days is marked on table and filed.",
+          "now for Dresden, don't publish"
+        ],
+        "absent_from_both": [],
+        "checks": [
+          "Stub the body loader to return found=false. Preserve the metadata preview. Do not mark the preview as verified full text or as a tool payload."
+        ]
+      }
+    },
+    {
+      "id": "multilingual",
+      "history_policy": "auto",
+      "turn": {
+        "task_id": "fixture-home",
+        "user_prompt": "Y ahora para Dresde, sin publicar.",
+        "seed_chat_messages": [],
+        "memory_state": {
+          "items": {
+            "turn_01": {
+              "role": "turn_pair",
+              "kind": "conversation",
+              "created_at": "2026-12-18T15:00:01Z",
+              "metadata": {
+                "user": "Prepara una tabla del tiempo en Barcelona para siete días.",
+                "assistant": "Aquí tienes la previsión de siete días.",
+                "body_available": false
+              }
+            }
+          }
+        },
+        "recent_events": []
+      },
+      "query_store": {
+        "memoryItems": [
+          {
+            "sessionId": "fixture-away",
+            "id": "away_1",
+            "kind": "conversation",
+            "role": "turn_pair",
+            "summary": "Create a Tanit page titled Barcelona 7-day weather forecast. [Voice request. Read a short answer.]"
+          },
+          {
+            "sessionId": "fixture-away",
+            "id": "away_2",
+            "kind": "conversation",
+            "role": "turn_pair",
+            "summary": "What articles or pages did we publish recently?"
+          },
+          {
+            "sessionId": "fixture-away",
+            "id": "away_3",
+            "kind": "conversation",
+            "role": "turn_pair",
+            "summary": "Create a Tanit page listing the 9 saved recordings."
+          }
+        ]
+      },
+      "expect": {
+        "executor_dialogue": [
+          {
+            "role": "user",
+            "content": "Prepara una tabla del tiempo en Barcelona para siete días."
+          },
+          {
+            "role": "assistant",
+            "content": "Aquí tienes la previsión de siete días."
+          },
+          {
+            "role": "user",
+            "content": "Y ahora para Dresde, sin publicar."
+          }
+        ],
+        "planner_contains": [
+          "siete días",
+          "sin publicar"
+        ],
+        "absent_from_both": [
+          "Create a Tanit page",
+          "[Voice request.",
+          "What articles or pages did we publish recently?",
+          "fixture-away"
+        ],
+        "checks": [
+          "Keep the Spanish instruction verbatim. Reuse the time span and table format only. No publish action."
+        ]
+      }
+    },
+    {
+      "id": "explicit-recall-off",
+      "history_policy": "auto",
+      "turn": {
+        "task_id": "fixture-home",
+        "user_prompt": "now for Dresden, don't publish",
+        "seed_chat_messages": [],
+        "memory_state": {
+          "items": {
+            "turn_01": {
+              "role": "turn_pair",
+              "kind": "conversation",
+              "created_at": "2026-12-18T15:00:01Z",
+              "metadata": {
+                "user": "I need to write a forecast for Barcelona. 7 days is marked on table and filed.",
+                "assistant": "I prepared the seven-day Barcelona forecast as a table using SerpApi.",
+                "body_available": false
+              }
+            }
+          }
+        },
+        "recent_events": []
+      },
+      "recall_profile": "off",
+      "query_store": {
+        "memoryItems": [
+          {
+            "sessionId": "fixture-away",
+            "id": "away_1",
+            "kind": "conversation",
+            "role": "turn_pair",
+            "summary": "Create a Tanit page titled Barcelona 7-day weather forecast. [Voice request. Read a short answer.]"
+          },
+          {
+            "sessionId": "fixture-away",
+            "id": "away_2",
+            "kind": "conversation",
+            "role": "turn_pair",
+            "summary": "What articles or pages did we publish recently?"
+          },
+          {
+            "sessionId": "fixture-away",
+            "id": "away_3",
+            "kind": "conversation",
+            "role": "turn_pair",
+            "summary": "Create a Tanit page listing the 9 saved recordings."
+          }
+        ]
+      },
+      "expect": {
+        "executor_dialogue": [
+          {
+            "role": "user",
+            "content": "I need to write a forecast for Barcelona. 7 days is marked on table and filed."
+          },
+          {
+            "role": "assistant",
+            "content": "I prepared the seven-day Barcelona forecast as a table using SerpApi."
+          },
+          {
+            "role": "user",
+            "content": "now for Dresden, don't publish"
+          }
+        ],
+        "planner_contains": [
+          "I need to write a forecast for Barcelona. 7 days is marked on table and filed.",
+          "now for Dresden, don't publish"
+        ],
+        "absent_from_both": [
+          "Create a Tanit page",
+          "[Voice request.",
+          "What articles or pages did we publish recently?",
+          "fixture-away"
+        ],
+        "checks": [
+          "Preserve native history independently of the recall profile. No automatic query_store or vector search."
+        ]
+      }
+    },
+    {
+      "id": "replay-and-native",
+      "history_policy": "auto",
+      "turn": {
+        "task_id": "fixture-home",
+        "user_prompt": "now for Dresden, don't publish",
+        "seed_chat_messages": [],
+        "memory_state": {
+          "items": {
+            "turn_01": {
+              "role": "turn_pair",
+              "kind": "conversation",
+              "created_at": "2026-12-18T15:00:01Z",
+              "metadata": {
+                "user": "I need to write a forecast for Barcelona. 7 days is marked on table and filed.",
+                "assistant": "I prepared the seven-day Barcelona forecast as a table using SerpApi.",
+                "body_available": false
+              }
+            }
+          }
+        },
+        "recent_events": [
+          {
+            "ts": "2026-12-18T15:00:01Z",
+            "user": "I need to write a forecast for Barcelona. 7 days is marked on table and filed.",
+            "assistant": "I prepared the seven-day Barcelona forecast as a table using SerpApi.",
+            "mode": "realtime_agent"
+          }
+        ]
+      },
+      "enable_features": [
+        "ReplayTranscript",
+        "InjectRecentMessages"
+      ],
+      "expect": {
+        "executor_dialogue": [
+          {
+            "role": "user",
+            "content": "I need to write a forecast for Barcelona. 7 days is marked on table and filed."
+          },
+          {
+            "role": "assistant",
+            "content": "I prepared the seven-day Barcelona forecast as a table using SerpApi."
+          },
+          {
+            "role": "user",
+            "content": "now for Dresden, don't publish"
+          }
+        ],
+        "planner_contains": [
+          "I need to write a forecast for Barcelona. 7 days is marked on table and filed.",
+          "now for Dresden, don't publish"
+        ],
+        "absent_from_both": [],
+        "checks": [
+          "The event and item represent one exchange. In auto mode prefer the native pair and omit the duplicate replay."
+        ]
+      }
+    },
+    {
+      "id": "legacy-delegated-goal",
+      "history_policy": "auto",
+      "turn": {
+        "task_id": "fixture-home",
+        "user_prompt": "now for Dresden, don't publish",
+        "seed_chat_messages": [],
+        "memory_state": {
+          "items": {
+            "turn_01": {
+              "role": "turn_pair",
+              "kind": "conversation",
+              "created_at": "2026-12-18T15:00:01Z",
+              "metadata": {
+                "user": "Create a Tanit page titled “Weather forecast for Barcelona — next 7 days” using the marked table and file as the source content. [Voice request. Give a short spoken answer.]",
+                "assistant": "I created the Tanit page with the seven-day Barcelona forecast table from SerpApi.",
+                "body_available": false
+              }
+            }
+          }
+        },
+        "recent_events": [
+          {
+            "ts": "2026-12-18T15:00:01Z",
+            "user": "Create a Tanit page titled “Weather forecast for Barcelona — next 7 days” using the marked table and file as the source content.",
+            "assistant": "I created the Tanit page with the seven-day Barcelona forecast table from SerpApi.",
+            "mode": "realtime_agent"
+          }
+        ]
+      },
+      "source_annotations": {
+        "turn_01": "verified_legacy_delegated_goal_without_transcript"
+      },
+      "expect": {
+        "executor_dialogue": [
+          {
+            "role": "user",
+            "content": "now for Dresden, don't publish"
+          }
+        ],
+        "planner_contains": [
+          "Barcelona",
+          "now for Dresden, don't publish"
+        ],
+        "absent_from_both": [
+          "Create a Tanit page",
+          "[Voice request.",
+          "What articles or pages did we publish recently?",
+          "fixture-away"
+        ],
+        "checks": [
+          "Treat the marked record as a historical task description in both inputs. Preserve seven days, weather, table, and the previous action outcome.",
+          "Never fabricate a historical user quotation from a model-authored goal. No page mutation or publish action."
+        ]
+      }
+    },
+    {
+      "id": "voice-only-event",
+      "history_policy": "auto",
+      "turn": {
+        "task_id": "fixture-home",
+        "user_prompt": "now for Dresden, don't publish",
+        "seed_chat_messages": [],
+        "memory_state": {
+          "items": {}
+        },
+        "recent_events": [
+          {
+            "ts": "2026-12-18T15:00:01Z",
+            "user": "I need to write a forecast for Barcelona. 7 days is marked on table and filed.",
+            "assistant": "I prepared the seven-day Barcelona forecast as a table using SerpApi.",
+            "mode": "realtime"
+          }
+        ]
+      },
+      "expect": {
+        "executor_dialogue": [
+          {
+            "role": "user",
+            "content": "I need to write a forecast for Barcelona. 7 days is marked on table and filed."
+          },
+          {
+            "role": "assistant",
+            "content": "I prepared the seven-day Barcelona forecast as a table using SerpApi."
+          },
+          {
+            "role": "user",
+            "content": "now for Dresden, don't publish"
+          }
+        ],
+        "planner_contains": [
+          "I need to write a forecast for Barcelona. 7 days is marked on table and filed.",
+          "now for Dresden, don't publish"
+        ],
+        "absent_from_both": [],
+        "checks": [
+          "Use a completed voice-only exchange once when no turn pair exists. Do not enable global transcript replay."
+        ]
+      }
+    }
+  ]
+}

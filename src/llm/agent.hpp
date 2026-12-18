@@ -82,6 +82,17 @@ struct Turn {
     /// resend full `messages[]` history. Roles other than user/assistant are
     /// skipped here (system is handled separately).
     nlohmann::json           seed_chat_messages = nlohmann::json::array();
+    /// Auto: a usable client seed wins, otherwise the session's own recent
+    /// turns are copied in as user/assistant messages. ClientOnly: the client
+    /// owns the thread, and an empty or filtered seed stays empty.
+    enum class ChatHistoryPolicy { Auto, ClientOnly };
+    ChatHistoryPolicy        chat_history_policy = ChatHistoryPolicy::Auto;
+    /// Spoken turn. The brevity rule is added to the system prompt. The user
+    /// message stays the spoken words, without the voice marker.
+    bool                     voice_request = false;
+    /// The stored user line is a model-written goal, not the person's words.
+    /// Later turns may describe the outcome. They must not quote the goal.
+    bool                     delegated_goal_only = false;
     std::vector<std::string> selection;     // explorer-selected files (may be empty)
     std::vector<std::string> open_files;    // files open in viewer tabs (may be empty)
     std::string              folder_hint;   // current Explorer folder ("" when N/A)

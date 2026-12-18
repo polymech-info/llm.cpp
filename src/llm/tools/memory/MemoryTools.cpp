@@ -581,12 +581,22 @@ ExecuteResult do_memory_find(const nlohmann::json& args) {
             exact.value("metadata", nlohmann::json::object());
         const nlohmann::json source_log =
             metadata.value("source_log", nlohmann::json::object());
-        if (exact.value("role", std::string{}) != "turn_pair" ||
-            !metadata.value("body_available", false) || !source_log.is_object()) {
+        auto assistant_preview = [&](const char* when_missing) {
             r.envelope["body_found"] = false;
-            r.envelope["message"] = "This item has no retrievable assistant body.";
+            r.envelope["verified"] = false;
+            const std::string preview = metadata.value("assistant", std::string{});
+            if (!preview.empty()) {
+                r.envelope["preview"] = preview;
+                r.envelope["message"] =
+                    "Assistant preview from the session item. Not a verified log body.";
+            } else {
+                r.envelope["message"] = when_missing;
+            }
             return r;
-        }
+        };
+        if (exact.value("role", std::string{}) != "turn_pair" ||
+            !metadata.value("body_available", false) || !source_log.is_object())
+            return assistant_preview("This item has no retrievable assistant body.");
 
         media::llm::chat_sessions::AgentFinalTextSlice slice;
         bool body_found = false;
@@ -598,10 +608,8 @@ ExecuteResult do_memory_find(const nlohmann::json& args) {
             return simple_error("memory_find: " + err);
         }
         r.envelope["body_found"] = body_found;
-        if (!body_found) {
-            r.envelope["message"] = "The canonical agent log is missing or was deleted.";
-            return r;
-        }
+        if (!body_found)
+            return assistant_preview("The canonical agent log is missing or was deleted.");
         r.envelope["final_text"] = std::move(slice.text);
         r.envelope["total_bytes"] = slice.total_bytes;
         r.envelope["offset"] = slice.offset;

@@ -204,14 +204,6 @@ std::vector<MemoryRecallCandidate> suppress_session_item_overlap(
         // Only suppress current-session rows that are already in the live window.
         // Cross-session / global hits are the point of recall.
         if (h.session_id == session_id && recent.count(h.item_id)) {
-            const std::string role = h.item.is_object() && h.item.contains("role")
-                && h.item["role"].is_string()
-                ? h.item["role"].get<std::string>() : std::string{};
-            // A turn_pair in the prompt is an excerpt. Keep it recallable.
-            if (role == "turn_pair") {
-                kept.push_back(std::move(h));
-                continue;
-            }
             ++suppressed_out;
             continue;
         }
@@ -596,6 +588,10 @@ std::vector<MemoryRecallCandidate> memory_recall_collect_candidates(
         const std::string sid = row.value("sessionId", std::string{});
         const std::string iid = row.value("id", std::string{});
         if (sid.empty() || iid.empty() || sid == session_id) continue;
+        const std::string role = row.value("role", std::string{});
+        const std::string kind = row.value("kind", std::string{});
+        // Other chats' turn text is an explicit lookup, not automatic context.
+        if (role == "turn_pair" || kind == "conversation") continue;
         const std::string key = sid + '\0' + iid;
         if (!seen.insert(key).second) continue;
         push_candidate(sid, iid, row, out);
@@ -803,10 +799,24 @@ bool query_shares_token(std::string_view query, std::string_view text)
 {
     const std::string q = media::strutil::lower_ascii(std::string(query));
     const std::string hay = media::strutil::lower_ascii(std::string(text));
+    auto bounded = [&](const std::string& token) {
+        std::size_t pos = 0;
+        while ((pos = hay.find(token, pos)) != std::string::npos) {
+            const bool left = pos == 0
+                || !std::isalnum(static_cast<unsigned char>(hay[pos - 1]));
+            const std::size_t end = pos + token.size();
+            const bool right = end >= hay.size()
+                || !std::isalnum(static_cast<unsigned char>(hay[end]));
+            if (left && right)
+                return true;
+            pos = end;
+        }
+        return false;
+    };
     std::string token;
     bool hit = false;
     auto flush = [&]() {
-        if (token.size() >= 4 && hay.find(token) != std::string::npos)
+        if (token.size() >= 4 && bounded(token))
             hit = true;
         token.clear();
     };

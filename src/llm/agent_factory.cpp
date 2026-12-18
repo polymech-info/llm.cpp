@@ -1542,35 +1542,16 @@ Result Agent::run(const Turn&             turn,
     std::vector<polymech::kbot::ChatMessage> messages;
     if (!prepared.system_prompt_is_null)
         messages.push_back({"system", prepared.system_prompt, {}, nlohmann::json()});
-    if (working.seed_chat_messages.is_array()) {
-        for (const auto& m : working.seed_chat_messages) {
-            if (!m.is_object())
-                continue;
-            const std::string role = m.value("role", "");
-            if (role != "user" && role != "assistant")
-                continue;
-            std::string content;
-            if (m.contains("content")) {
-                if (m["content"].is_string())
-                    content = m["content"].get<std::string>();
-                else if (m["content"].is_array()) {
-                    // OpenAI multimodal parts — concatenate text leaves only.
-                    for (const auto& part : m["content"]) {
-                        if (part.is_object() && part.contains("text") && part["text"].is_string())
-                            content += part["text"].get<std::string>();
-                        else if (part.is_string())
-                            content += part.get<std::string>();
-                    }
-                }
-            }
-            if (content.empty())
-                continue;
-            messages.push_back({role, content, {}, nlohmann::json()});
-        }
+    const auto client_seed = detail::usable_seed_messages(working.seed_chat_messages);
+    const bool client_owns =
+        working.chat_history_policy == Turn::ChatHistoryPolicy::ClientOnly;
+    if (client_owns || !client_seed.empty()) {
+        for (const auto& prior : client_seed)
+            messages.push_back({prior.role, prior.content, {}, nlohmann::json()});
     } else if (pm::llm::has_feature(working.structured_memory_features,
                                     pm::llm::StructuredMemoryFeature::InjectRecentMessages)) {
         for (const auto& prior : detail::recent_dialogue_messages(
-                 working.memory_state, working.user_prompt)) {
+                 working.memory_state, working.user_prompt, working.recent_events)) {
             if (prior.content.empty())
                 continue;
             messages.push_back({prior.role, prior.content, {}, nlohmann::json()});

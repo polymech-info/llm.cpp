@@ -1473,6 +1473,8 @@ nlohmann::json session_persist_artifacts_from_result(const std::string& session_
                 {"path", source_log_path},
             };
         }
+        if (planner_meta.is_object() && planner_meta.value("delegated_goal_only", false))
+            metadata["delegated_goal_only"] = true;
         if (planner_meta.is_object()) {
             nlohmann::json proposed = nlohmann::json::object();
             for (const char* field : {"intent", "action", "subject"}) {

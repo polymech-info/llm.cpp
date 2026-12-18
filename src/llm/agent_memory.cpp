@@ -153,18 +153,17 @@ ScheduledTask* try_load_session_into_cache_locked(SessionStore& s, const std::st
             logger::error("session load failed id=" + id + " " + err);
             return nullptr;
         }
-        if (!found)
-            return nullptr;
+        if (found) {
+            ScheduledTask t;
+            t.id = id;
+            t.title = "chat-session";
+            deserialize_session_task(j, t);
+            // Don't trust the document's id field over the caller's id.
+            t.id = id;
 
-        ScheduledTask t;
-        t.id = id;
-        t.title = "chat-session";
-        deserialize_session_task(j, t);
-        // Don't trust the document's id field over the caller's id.
-        t.id = id;
-
-        auto [ins, _ok] = s.sessions.emplace(id, std::move(t));
-        return &ins->second;
+            auto [ins, _ok] = s.sessions.emplace(id, std::move(t));
+            return &ins->second;
+        }
     }
 
     const fs::path path = session_file_path_for(fid);

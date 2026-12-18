@@ -237,6 +237,9 @@ void RealtimeAgentBridge::run_agent_worker(std::string call_id, std::string goal
         if (cfg_.prepare_turn) {
             try { cfg_.prepare_turn(turn); } catch (...) {}
         }
+        turn.voice_request = true;
+        turn.source_log_session_id = sid;
+        turn.source_log_id = call_id;
 
         // Hydrate prior turns/structured memory for multi-turn continuity.
         session_load(sid, turn.memory_state, turn.recent_events, 20);
@@ -311,7 +314,7 @@ void RealtimeAgentBridge::run_agent_worker(std::string call_id, std::string goal
                 nlohmann::json entry = nlohmann::json::object();
                 entry["ts"] = now_iso8601();
                 std::string u = media::str_san::utf8_safe_ellipsize(
-                    goal, pm::llm::k_session_memory_user_chars, "\u2026");
+                    turn.user_prompt, pm::llm::k_session_memory_user_chars, "\u2026");
                 entry["user"] = std::move(u);
                 std::string a = media::str_san::utf8_safe_ellipsize(
                     res.final_text, pm::llm::k_session_memory_asst_chars, "\u2026");

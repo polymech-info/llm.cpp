@@ -574,13 +574,16 @@ void append_recent_turns(std::ostringstream& s,
             if (it == o.end() || !it->is_string()) return {};
             return it->get_ref<const std::string&>();
         };
-        std::string_view user_sv = field(meta, "user");
+        const bool goal_only = json_child_bool(meta, "delegated_goal_only");
+        std::string_view user_sv = goal_only ? std::string_view{} : field(meta, "user");
         std::string_view asst_sv = field(meta, "assistant");
-        if (user_sv.empty() && asst_sv.empty())
+        const bool from_summary = user_sv.empty() && asst_sv.empty();
+        if (from_summary)
             user_sv = field(item, "summary");
-        const std::string user = view.include_quotes
+        const bool show_text = view.include_quotes || from_summary || goal_only;
+        const std::string user = show_text && !goal_only
             ? recent_turn_text(user_sv, pm::llm::k_recent_turns_user_chars) : std::string{};
-        const std::string asst = view.include_quotes
+        const std::string asst = show_text
             ? recent_turn_text(asst_sv, pm::llm::k_recent_turns_asst_chars) : std::string{};
 
         const nlohmann::json* calls = nullptr;
@@ -592,8 +595,16 @@ void append_recent_turns(std::ostringstream& s,
         const char* user_post = "\u201d\n";
         const char* asst_pre = "  Assistant: \u201c";
         const char* asst_post = "\u201d\n";
-        std::string user_line = user.empty() ? std::string{} : std::string(user_pre) + user + user_post;
-        std::string asst_line = asst.empty() ? std::string{} : std::string(asst_pre) + asst + asst_post;
+        std::string user_line;
+        std::string asst_line;
+        if (from_summary && !user.empty())
+            user_line = "Earlier summary: " + user + "\n";
+        else if (!user.empty())
+            user_line = std::string(user_pre) + user + user_post;
+        if (goal_only && !asst.empty())
+            asst_line = "Earlier result: " + asst + "\n";
+        else if (!asst.empty())
+            asst_line = std::string(asst_pre) + asst + asst_post;
 
         // Hints are droppable. Recall lines are kept whole or omitted.
         // A single ellipsize of the record used to cut the recall id off the end.
@@ -1145,6 +1156,10 @@ static std::string build_system_prompt_impl(const Turn& turn,
 
     if (!external.empty())
         s << external << "\n\n---\n\n";
+    if (turn.voice_request) {
+        s << "This turn was spoken. Reply in two or three short plain sentences: "
+             "no markdown, lists, tables, or long paths unless asked.\n\n";
+    }
 
     if (context_on(ACF::Runtime))
         append_runtime_environment_context(s);
@@ -1276,8 +1291,10 @@ static std::string build_system_prompt_impl(const Turn& turn,
                 pm::llm::has_feature(turn.structured_memory_features, SMF::InjectRecentMessages);
             // Quotes move into the message list when native history is on.
             // Tool hints stay here so a follow-up can still see the call id.
+            const bool client_history =
+                turn.chat_history_policy == Turn::ChatHistoryPolicy::ClientOnly;
             if (pm::llm::has_feature(turn.structured_memory_features, SMF::InjectItems)
-                && !replay_transcript)
+                && !replay_transcript && !client_history)
                 append_recent_turns(s, turn.memory_state, RecentTurnView{
                     .advertise_body_recall = has_memory_find,
                     .include_quotes = !native_history,
@@ -1289,7 +1306,23 @@ static std::string build_system_prompt_impl(const Turn& turn,
             if (pm::llm::has_feature(turn.structured_memory_features, SMF::InjectPendingRecall)
                 && !turn.pending_recall_inject.empty())
                 append_pending_recall(s, turn.pending_recall_inject);
-            if (replay_transcript && turn.recent_events.is_array() && !turn.recent_events.empty()) {
+            if (replay_transcript && !client_history
+                && turn.recent_events.is_array() && !turn.recent_events.empty()) {
+                std::vector<std::string> covered_users;
+                if (turn.memory_state.is_object() && turn.memory_state.contains("items")
+                    && turn.memory_state["items"].is_object()) {
+                    for (const auto& row : turn.memory_state["items"].items()) {
+                        if (!row.value().is_object()
+                            || json_child_string(row.value(), "role") != "turn_pair")
+                            continue;
+                        const auto& meta = row.value().contains("metadata")
+                            && row.value()["metadata"].is_object()
+                            ? row.value()["metadata"] : row.value();
+                        const std::string covered = json_child_string(meta, "user");
+                        if (!covered.empty())
+                            covered_users.push_back(covered);
+                    }
+                }
                 std::vector<std::string> kept;
                 std::size_t total_chars = 0;
                 bool omitted = false;
@@ -1308,6 +1341,10 @@ static std::string build_system_prompt_impl(const Turn& turn,
                     const std::string user = user_sv.size() <= pm::llm::k_session_memory_user_chars
                         ? std::string(user_sv)
                         : media::str_san::utf8_safe_ellipsize(user_sv, pm::llm::k_session_memory_user_chars, "\u2026");
+                    if (!user.empty()
+                        && std::find(covered_users.begin(), covered_users.end(), std::string(user_sv))
+                            != covered_users.end())
+                        continue;
                     const std::string asst = asst_sv.size() <= pm::llm::k_session_memory_asst_chars
                         ? std::string(asst_sv)
                         : media::str_san::utf8_safe_ellipsize(asst_sv, pm::llm::k_session_memory_asst_chars, "\u2026");
@@ -1469,9 +1506,52 @@ static std::string build_system_prompt_impl(const Turn& turn,
     return out;
 }
 
+std::vector<DialogueMessage> usable_seed_messages(const nlohmann::json& seed)
+{
+    std::vector<DialogueMessage> out;
+    if (!seed.is_array())
+        return out;
+    for (const auto& message : seed) {
+        if (!message.is_object() || !message.contains("role") || !message["role"].is_string())
+            continue;
+        const std::string role = message["role"].get<std::string>();
+        if (role != "user" && role != "assistant")
+            continue;
+        if (!message.contains("content"))
+            continue;
+        std::string content;
+        if (message["content"].is_string())
+            content = message["content"].get<std::string>();
+        else if (message["content"].is_array()) {
+            for (const auto& part : message["content"]) {
+                std::string piece;
+                if (part.is_string())
+                    piece = part.get<std::string>();
+                else if (part.is_object() && part.contains("text") && part["text"].is_string())
+                    piece = part["text"].get<std::string>();
+                if (piece.empty())
+                    continue;
+                if (!content.empty())
+                    content.push_back('\n');
+                content += piece;
+            }
+        }
+        const auto begin = content.find_first_not_of(" \t\r\n");
+        if (begin == std::string::npos)
+            continue;
+        const auto end = content.find_last_not_of(" \t\r\n");
+        content = content.substr(begin, end - begin + 1);
+        if (content.empty())
+            continue;
+        out.push_back(DialogueMessage{role, std::move(content)});
+    }
+    return out;
+}
+
 std::vector<DialogueMessage> recent_dialogue_messages(
     const nlohmann::json& memory_state,
-    std::string_view current_user)
+    std::string_view /*current_user*/,
+    const nlohmann::json& recent_events)
 {
     std::vector<DialogueMessage> out;
     if (!memory_state.is_object() || !memory_state.contains("items")
@@ -1494,8 +1574,27 @@ std::vector<DialogueMessage> recent_dialogue_messages(
     });
     if (pairs.size() > pm::llm::k_recent_messages_max_pairs)
         pairs.resize(pm::llm::k_recent_messages_max_pairs);
-    if (pairs.empty())
+    if (pairs.empty()) {
+        if (!recent_events.is_array())
+            return out;
+        for (auto it = recent_events.rbegin(); it != recent_events.rend(); ++it) {
+            if (!it->is_object())
+                continue;
+            const std::string mode = json_child_string(*it, "mode");
+            if (mode != "realtime" && mode != "realtime_agent")
+                continue;
+            const std::string user = json_child_string(*it, "user");
+            const std::string assistant = json_child_string(*it, "assistant");
+            if (user.empty() && assistant.empty())
+                continue;
+            if (!user.empty())
+                out.push_back(DialogueMessage{"user", user});
+            if (!assistant.empty())
+                out.push_back(DialogueMessage{"assistant", assistant});
+            break;
+        }
         return out;
+    }
 
     std::size_t budget = pm::llm::k_recent_messages_chars;
     std::vector<DialogueMessage> newest_first;
@@ -1503,9 +1602,9 @@ std::vector<DialogueMessage> recent_dialogue_messages(
         const auto& item = *pairs[i].second;
         const auto& meta = item.contains("metadata") && item["metadata"].is_object()
             ? item["metadata"] : item;
-        const std::string user = json_child_string(meta, "user");
-        if (i == 0 && !current_user.empty() && user == current_user)
+        if (json_child_bool(meta, "delegated_goal_only"))
             continue;
+        const std::string user = json_child_string(meta, "user");
         std::string assistant = json_child_string(meta, "assistant");
         const bool newest = newest_first.empty();
         if (newest && json_child_bool(meta, "body_available")

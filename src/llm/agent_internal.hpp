@@ -209,9 +209,12 @@ struct DialogueMessage {
     std::string content;
 };
 
+std::vector<DialogueMessage> usable_seed_messages(const nlohmann::json& seed);
+
 std::vector<DialogueMessage> recent_dialogue_messages(
     const nlohmann::json& memory_state,
-    std::string_view current_user);
+    std::string_view current_user,
+    const nlohmann::json& recent_events);
 
 /// Same-directory replace. The destination is left intact when the replace
 /// fails. `from` is removed only after a successful replace, or by the caller

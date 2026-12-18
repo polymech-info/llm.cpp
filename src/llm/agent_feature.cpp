@@ -8,6 +8,7 @@
 #include "policy/app_policy.hpp"
 #endif
 #include "agent_internal.hpp"  // detail::, build_system_prompt
+#include "loopback_agent_client.hpp"
 #include "string/string_utils.hpp"
 
 #if defined(FEATURE_HOME_LLM_TOOLS) && FEATURE_HOME_LLM_TOOLS
@@ -172,6 +173,16 @@ static constexpr int k_default_planner_schema_budget = 8;
 void append_planner_session_memory(std::ostringstream& user, const Turn& turn)
 {
     using SMF = pm::llm::StructuredMemoryFeature;
+    if (turn.chat_history_policy == Turn::ChatHistoryPolicy::ClientOnly) {
+        const auto seed = detail::usable_seed_messages(turn.seed_chat_messages);
+        if (!seed.empty()) {
+            user << "\n## Client history\n";
+            for (const auto& message : seed)
+                user << (message.role == "assistant" ? "Assistant: " : "User: ")
+                     << message.content << "\n";
+        }
+        return;
+    }
     const auto& memory_state = turn.memory_state;
     if (!memory_state.is_object())
         return;
@@ -191,6 +202,34 @@ void append_planner_session_memory(std::ostringstream& user, const Turn& turn)
         detail::append_recent_turns(user, memory_state, detail::RecentTurnView{
             .advertise_body_recall = memory_find_enabled,
         });
+        bool any_turn_pair = false;
+        if (memory_state.contains("items") && memory_state["items"].is_object()) {
+            for (const auto& row : memory_state["items"].items()) {
+                if (row.value().is_object() && row.value().value("role", std::string{}) == "turn_pair") {
+                    any_turn_pair = true;
+                    break;
+                }
+            }
+        }
+        if (!any_turn_pair && turn.recent_events.is_array()) {
+            for (auto it = turn.recent_events.rbegin(); it != turn.recent_events.rend(); ++it) {
+                if (!it->is_object())
+                    continue;
+                const std::string mode = it->value("mode", std::string{});
+                if (mode != "realtime" && mode != "realtime_agent")
+                    continue;
+                const std::string spoken_user = it->value("user", std::string{});
+                const std::string spoken_assistant = it->value("assistant", std::string{});
+                if (spoken_user.empty() && spoken_assistant.empty())
+                    continue;
+                user << "\n## Spoken turn\n";
+                if (!spoken_user.empty())
+                    user << "User: " << spoken_user << "\n";
+                if (!spoken_assistant.empty())
+                    user << "Assistant: " << spoken_assistant << "\n";
+                break;
+            }
+        }
         // Give the planner the same recent-item window as the executor so an
         // exact prior artifact locator wins over a broad discovery glob.
         // The tighter byte budget still keeps routing inexpensive.
@@ -953,11 +992,15 @@ public:
             turn.structured_memory_features, pm::llm::StructuredMemoryFeature::EmitMemoryUpdate);
 
         // ── Normal successful turn: artifacts / turn-pairs ────────────────────
+        nlohmann::json planner_for_store = turn.planner_meta.is_object()
+            ? turn.planner_meta : nlohmann::json::object();
+        if (turn.delegated_goal_only)
+            planner_for_store["delegated_goal_only"] = true;
         nlohmann::json memory_update = session_persist_artifacts_from_result(
             turn.task_id, turn.user_prompt, result,
             turn.structured_memory_features, /*context_files=*/{},
             turn.source_log_session_id, turn.source_log_id, turn.source_log_path,
-            turn.planner_meta);
+            planner_for_store);
         if (memory_update.contains("evicted_item_ids") &&
             memory_update["evicted_item_ids"].is_array()) {
             memory_recall_remove_session_items(
@@ -1640,14 +1683,21 @@ void apply_planner_tool_selection(Turn& turn, const ProviderSettings& provider)
         turn.planner_meta["planner_builtin_injected"] = true;
     if (planner_null_inject_ignored)
         turn.planner_meta["planner_null_inject_ignored"] = true;
+    if (loopback_client::is_loopback_router(planner_router)) {
+        turn.planner_meta["reason"] = "loopback: planner prompt captured";
+        turn.planner_meta["fallback"] = true;
+        return;
+    }
 
     const bool planner_local_llama = llama_client::is_llama_router(planner_router);
     std::unique_ptr<polymech::kbot::LLMClient> planner_client;
     if (!planner_local_llama)
         planner_client = std::make_unique<polymech::kbot::LLMClient>(opts);
 
-    const auto planner_reasoning_effort =
+    auto planner_reasoning_effort =
         media::pixlwiz_cli::tanit_planner_reasoning_effort(planner_model);
+    if (planner_reasoning_effort && *planner_reasoning_effort == "none")
+        planner_reasoning_effort.reset();
     if (planner_reasoning_effort)
         turn.planner_meta["reasoning_effort"] = *planner_reasoning_effort;
 
@@ -1685,14 +1735,12 @@ void apply_planner_tool_selection(Turn& turn, const ProviderSettings& provider)
 
     auto note_planner_failure = [&](const std::string& reason) {
         logger::warn(std::string("agent planner: ") + reason);
-        if (effective_strategy == PlannerStrategy::IntentOnly) {
+        turn.planner_meta["fallback"] = true;
+        turn.planner_meta["failure_safety_net"] = false;
+        turn.planner_meta["reason"] = reason;
+        if (effective_strategy == PlannerStrategy::IntentOnly)
             turn.planner_meta["strategy"] = "intent_only";
-            turn.planner_meta["fallback"] = true;
-            turn.planner_meta["failure_safety_net"] = true;
-            turn.planner_meta["reason"] = reason;
-            return;
-        }
-        pin_planner_tool_safety_net(turn, /*is_fallback=*/true, reason, "failure_safety_net");
+        // A failed planner must not hide the catalog behind memory tools.
     };
 
     if (!resp.success) {
