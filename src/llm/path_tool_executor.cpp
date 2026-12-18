@@ -15,7 +15,7 @@
 //   audio/      AudioTools.cpp       – speak, play_file, audio_transcribe (FEATURE_STT)
 //                                       + abort_active_speak_impl + g_tts_out
 //   memory/     MemoryTools.cpp      – memory_read / write / append_event / find
-//   scheduler/  SchedulerTools.cpp   – schedule_at / in / every / cancel / list
+//   scheduler/  SchedulerTools.cpp   – schedule_at / in / every / cancel / list, clock_alarm
 //   service/    ServiceTools.cpp     – service_* Tanit CMS / VFS API (FEATURE_INSTALLER_VFS)
 //   inquire/    InquireTools.cpp     – ask_user (FTXUI + reply-file backend)
 //   mcp/        McpBridge.cpp        – MCP bridge (loaded by agent_feature)
@@ -330,6 +330,7 @@ ExecuteResult execute_impl(const std::string& name_in, const nlohmann::json& arg
         if (name == "schedule_every")  return log_done(do_schedule_every(arguments));
         if (name == "schedule_cancel") return log_done(do_schedule_cancel(arguments));
         if (name == "schedule_list")   return log_done(do_schedule_list(arguments));
+        if (name == "clock_alarm")     return log_done(do_clock_alarm(arguments));
 #endif
 
         // Memory

@@ -367,6 +367,7 @@ std::vector<ToolDef> tool_catalog() {
         make_schedule_every(),
         make_schedule_cancel(),
         make_schedule_list(),
+        make_clock_alarm(),
 #endif
         make_memory_read(),
         make_memory_write(),

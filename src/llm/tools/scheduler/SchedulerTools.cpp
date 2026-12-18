@@ -3,6 +3,10 @@
 
 #include "llm/agent_memory.hpp"
 
+#if defined(__ANDROID__)
+#include "pm_android_host.hpp"
+#endif
+
 #include <cctype>
 #include <chrono>
 
@@ -307,6 +311,7 @@ ToolDef make_schedule_in() {
         "schedule_in",
         "Schedule a one-shot task to run after a delay. "
         "Use when the user says 'in 30 seconds', 'after 5 minutes', or 'remind me'. "
+        "Not the phone Clock app; an ordinary alarm or timer is clock_alarm. "
         "execution=agent (default) runs the prompt. execution=notification is the reminder "
         "and does not call the model. execution=tool runs write_file with arguments frozen "
         "at create and does not call the model. precision=time_sensitive is only valid for notification. "
@@ -367,6 +372,151 @@ ToolDef make_schedule_list() {
         nlohmann::json{
             {"type", "object"},
             {"properties", nlohmann::json::object()},
+        }};
+}
+
+namespace {
+
+std::string clock_lower(std::string text) {
+    for (char& c : text)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return text;
+}
+
+std::string clock_trim(std::string text) {
+    const auto start = text.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos)
+        return {};
+    const auto end = text.find_last_not_of(" \t\r\n");
+    text = text.substr(start, end - start + 1);
+    if (text.size() > 120)
+        text.resize(120);
+    return text;
+}
+
+int clock_weekday(const std::string& raw) {
+    const std::string day = clock_lower(raw);
+    if (day == "sun" || day == "sunday") return 1;
+    if (day == "mon" || day == "monday") return 2;
+    if (day == "tue" || day == "tuesday") return 3;
+    if (day == "wed" || day == "wednesday") return 4;
+    if (day == "thu" || day == "thursday") return 5;
+    if (day == "fri" || day == "friday") return 6;
+    if (day == "sat" || day == "saturday") return 7;
+    return 0;
+}
+
+} // namespace
+
+ExecuteResult do_clock_alarm(const nlohmann::json& args) {
+    const std::string kind = clock_lower(args.value("kind", std::string{}));
+    if (kind != "alarm" && kind != "timer")
+        return simple_error("clock_alarm: kind must be alarm or timer");
+
+    nlohmann::json request = {{"kind", kind}};
+    const std::string message = clock_trim(args.value("message", std::string{}));
+    if (!message.empty())
+        request["message"] = message;
+
+    if (kind == "timer") {
+        if (!args.contains("seconds") || !args["seconds"].is_number())
+            return simple_error("clock_alarm: 'seconds' (integer) is required for a timer");
+        const int seconds = args["seconds"].get<int>();
+        if (seconds < 1 || seconds > 86400)
+            return simple_error("clock_alarm: seconds must be from 1 to 86400");
+        request["seconds"] = seconds;
+    } else {
+        if (!args.contains("hour") || !args["hour"].is_number())
+            return simple_error("clock_alarm: 'hour' (integer) is required for an alarm");
+        if (!args.contains("minute") || !args["minute"].is_number())
+            return simple_error("clock_alarm: 'minute' (integer) is required for an alarm");
+        const int hour = args["hour"].get<int>();
+        const int minute = args["minute"].get<int>();
+        if (hour < 0 || hour > 23)
+            return simple_error("clock_alarm: hour must be 0 to 23");
+        if (minute < 0 || minute > 59)
+            return simple_error("clock_alarm: minute must be 0 to 59");
+        request["hour"] = hour;
+        request["minute"] = minute;
+        if (args.contains("days")) {
+            if (!args["days"].is_array())
+                return simple_error("clock_alarm: days must be an array of weekday names");
+            nlohmann::json days = nlohmann::json::array();
+            for (const auto& value : args["days"]) {
+                if (!value.is_string())
+                    return simple_error("clock_alarm: days must be weekday names");
+                const int id = clock_weekday(value.get<std::string>());
+                if (id == 0)
+                    return simple_error("clock_alarm: days must be sun, mon, tue, wed, thu, fri, or sat");
+                days.push_back(id);
+            }
+            if (!days.empty())
+                request["days"] = std::move(days);
+        }
+        if (args.contains("vibrate")) {
+            if (!args["vibrate"].is_boolean())
+                return simple_error("clock_alarm: vibrate must be a boolean");
+            request["vibrate"] = args["vibrate"].get<bool>();
+        }
+    }
+
+#if defined(__ANDROID__)
+    std::string reply;
+    std::string err;
+    if (!pm::android::device_clock(request.dump(), reply, err))
+        return simple_error(err.empty() ? "clock_alarm: Clock app failed" : err);
+    const nlohmann::json body = nlohmann::json::parse(reply, nullptr, false);
+    if (body.is_discarded() || !body.is_object())
+        return simple_error("clock_alarm: Clock app returned invalid JSON");
+    if (!body.value("ok", false))
+        return simple_error(body.value("error", std::string{"clock_alarm: Clock app failed"}));
+    return simple_ok(body);
+#else
+    (void)request;
+    return simple_error("clock_alarm is the phone Clock app; this host has no Clock");
+#endif
+}
+
+ToolDef make_clock_alarm() {
+    return ToolDef{
+        "clock_alarm",
+        "Hand an ordinary alarm or a countdown to the phone Clock app. "
+        "kind=alarm is a local hour and minute, not UTC: 7:30 is hour 7, minute 30. "
+        "Omit days for a one-time alarm; sun, mon, tue, wed, thu, fri, sat repeats. "
+        "kind=timer is a Clock countdown; one minute is seconds 60. "
+        "This is not a Tanit reminder. Use schedule_in when Tanit should remind them. "
+        "Do not ask the user to confirm it. A host without a Clock app returns an error.",
+        nlohmann::json{
+            {"type", "object"},
+            {"properties",
+             {
+                 {"kind",
+                  {{"type", "string"},
+                   {"enum", {"alarm", "timer"}},
+                   {"description", "alarm is a Clock time of day. timer is a Clock countdown."}}},
+                 {"hour",
+                  {{"type", "integer"},
+                   {"minimum", 0},
+                   {"maximum", 23},
+                   {"description", "Local hour for kind=alarm."}}},
+                 {"minute",
+                  {{"type", "integer"},
+                   {"minimum", 0},
+                   {"maximum", 59},
+                   {"description", "Local minute for kind=alarm."}}},
+                 {"seconds",
+                  {{"type", "integer"},
+                   {"minimum", 1},
+                   {"maximum", 86400},
+                   {"description", "Countdown length for kind=timer. One minute is 60."}}},
+                 {"message", {{"type", "string"}, {"description", "Label on the Clock alarm or timer."}}},
+                 {"days",
+                  {{"type", "array"},
+                   {"items", {{"type", "string"}, {"enum", {"sun", "mon", "tue", "wed", "thu", "fri", "sat"}}}},
+                   {"description", "Repeat days for kind=alarm. Omit for once."}}},
+                 {"vibrate", {{"type", "boolean"}, {"description", "Whether the Clock alarm vibrates."}}},
+             }},
+            {"required", nlohmann::json::array({"kind"})},
         }};
 }
 

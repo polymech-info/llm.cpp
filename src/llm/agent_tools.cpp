@@ -184,6 +184,11 @@ static constexpr AgentToolInfo k_registry[] = {
     { AgentTool::ScheduleList,      "schedule_list",
       "List all current scheduled tasks.",
       AgentToolGroup::Scheduler },
+
+    // Shares ScheduleAt: the tool bitmask is full. The Clock app is not the task store.
+    { AgentTool::ScheduleAt,        "clock_alarm",
+      "Hand an ordinary alarm or timer to the phone Clock app.",
+      AgentToolGroup::Scheduler },
 #endif
 
     // ── Memory ────────────────────────────────────────────────────────────

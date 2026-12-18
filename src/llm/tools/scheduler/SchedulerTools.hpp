@@ -17,11 +17,13 @@ ExecuteResult do_schedule_in(const nlohmann::json& args);
 ExecuteResult do_schedule_every(const nlohmann::json& args);
 ExecuteResult do_schedule_cancel(const nlohmann::json& args);
 ExecuteResult do_schedule_list(const nlohmann::json& args);
+ExecuteResult do_clock_alarm(const nlohmann::json& args);
 
 ToolDef make_schedule_at();
 ToolDef make_schedule_in();
 ToolDef make_schedule_every();
 ToolDef make_schedule_cancel();
 ToolDef make_schedule_list();
+ToolDef make_clock_alarm();
 
 } // namespace media::llm::path::detail
