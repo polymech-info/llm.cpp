@@ -560,6 +560,11 @@ void pm_image_register_llm(CLI::App& app, PmImageCliState& s) {
         "On a running --live session: on or off. on uses --video-input when set.")
         ->check(CLI::IsMember({"on", "off"}, CLI::ignore_case))
         ->group("API Mode");
+    s.llm_agent_cmd->add_option(
+        "--live-mute", s.ag_live_mute,
+        "On a running --live session: on mutes the microphone, off unmutes.")
+        ->check(CLI::IsMember({"on", "off"}, CLI::ignore_case))
+        ->group("API Mode");
     s.llm_agent_cmd->add_flag(
         "--live-stop", s.ag_live_stop,
         "Ask the running GPT-Live session to close, then exit.")
@@ -572,6 +577,16 @@ void pm_image_register_llm(CLI::App& app, PmImageCliState& s) {
         "--live-seconds", s.ag_live_seconds,
         "Stop --live after this many seconds. 0 waits for Ctrl+C or --live-stop.")
         ->default_val(0)
+        ->group("API Mode");
+    s.llm_agent_cmd->add_option(
+        "--live-eagerness", s.ag_live_eagerness,
+        "GPT-Live speech eagerness: low, medium, or high. Empty uses the chat preset.")
+        ->check(CLI::IsMember({"low", "medium", "high"}, CLI::ignore_case))
+        ->group("API Mode");
+    s.llm_agent_cmd->add_option(
+        "--live-idle", s.ag_live_idle,
+        "GPT-Live standby after this many idle seconds (5-60). 0 stays active. "
+        "Unset uses the chat preset.")
         ->group("API Mode");
 #endif
     s.llm_agent_cmd->add_flag(

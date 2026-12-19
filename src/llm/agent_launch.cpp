@@ -124,6 +124,12 @@ bool resolve_agent_launch(const AgentLaunchSpec& spec,
         logger::trace("agent: ignoring stored api_mode=realtime for a text turn; using responses");
         out.provider.api_mode = LlmApiMode::Responses;
     }
+    // chat.api_mode=live is the GPT-Live flag. A stored value must not hijack
+    // a text turn; `--live` starts that session on its own path.
+    if (mode_raw == "live") {
+        logger::trace("agent: ignoring stored api_mode=live for a text turn; using responses");
+        out.provider.api_mode = LlmApiMode::Responses;
+    }
     out.provider.streaming_mode = streaming_mode_from_string(spec.streaming);
     // llama.cpp / Ollama / other OpenAI-compat hosts expose /v1/chat/completions,
     // not /v1/responses. Explicit realtime (voice) stays on the WS transport.

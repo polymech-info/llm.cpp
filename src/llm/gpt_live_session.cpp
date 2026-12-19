@@ -18,7 +18,18 @@
 #include <rtc/rtc.hpp>
 
 #include "core/cli_cancel.hpp"
+#include "core/settings_runtime.hpp"
+#include "core/settings_store.hpp"
+#include "llm/agent.hpp"
+#include "llm/agent_launch.hpp"
+#include "llm/agent_memory.hpp"
+#include "llm/agent_runner.hpp"
+#include "llm/agent_runner_log.hpp"
+#include "llm/agent_runner_session.hpp"
+#include "llm/agent_store_io.hpp"
+#include "llm/path_tool_executor.hpp"
 #include "logging/logger.h"
+#include "string/string_sanitizers.hpp"
 #include "pm/audio/devices.hpp"
 #include "pm/audio/opus_stream.hpp"
 #include "pm/audio/sink_host.hpp"
@@ -32,12 +43,17 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <iostream>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <thread>
+#include <vector>
 
 namespace media::llm::gpt_live {
 namespace {
@@ -47,6 +63,296 @@ constexpr int k_max_w = 1280;
 constexpr int k_max_h = 720;
 constexpr char k_marker_ask[] =
     "Read the six digits on the display in order. If you cannot see them, say so.";
+constexpr char k_share_off_think[] = "Video sharing is off.";
+constexpr char k_share_on_think[] = "Video sharing is on.";
+constexpr char k_share_off_instr[] =
+    "The camera is off. Treat earlier images as history. If asked what's visible now, "
+    "say you have no live view. Don't announce this change.";
+constexpr char k_share_on_instr[] =
+    "Sharing has resumed. Use new frames to describe the current view. Don't announce this change.";
+constexpr size_t k_live_append_chars = 1800;
+constexpr size_t k_transcript_keep = 4000;
+
+std::string lower_copy(std::string s);
+
+bool utf8_cont(unsigned char byte)
+{
+    return (byte & 0xc0) == 0x80;
+}
+
+std::string clip_tail(std::string text, size_t keep)
+{
+    if (text.size() <= keep)
+        return text;
+    size_t start = text.size() - keep;
+    while (start < text.size() && utf8_cont(static_cast<unsigned char>(text[start])))
+        ++start;
+    return text.substr(start);
+}
+
+std::string clip_append(std::string text)
+{
+    if (text.size() <= k_live_append_chars)
+        return text;
+    size_t end = k_live_append_chars;
+    while (end > 0 && utf8_cont(static_cast<unsigned char>(text[end])))
+        --end;
+    text.resize(end);
+    return text;
+}
+
+std::string normalize_eagerness(std::string value)
+{
+    value = lower_copy(std::move(value));
+    if (value == "low" || value == "high")
+        return value;
+    return "medium";
+}
+
+int clamp_idle_timeout(int seconds)
+{
+    if (seconds <= 0)
+        return 0;
+    if (seconds < 5)
+        return 5;
+    if (seconds > 60)
+        return 60;
+    return seconds;
+}
+
+// Host Live sessions cannot link RealtimeAgentBridge: that class lives in
+// tanit-chat-plugin, and the host looks the add-on up with FindComponent.
+// Delegation uses the same run_turn thunk the rest of the host already calls.
+class LiveBrain {
+public:
+    using SendResult = std::function<void(const std::string& call_id, const std::string& output_json)>;
+
+    LiveBrain(const Request& request, SendResult send)
+        : request_(request)
+        , send_(std::move(send))
+        , session_id_(media::llm::agent::session_create())
+    {
+    }
+
+    ~LiveBrain() { stop(); }
+
+    LiveBrain(const LiveBrain&) = delete;
+    LiveBrain& operator=(const LiveBrain&) = delete;
+
+    void handle(const std::string& call_id, const std::string& goal)
+    {
+        if (stopping_.load() || goal.empty()) {
+            if (send_ && goal.empty())
+                send_(call_id, nlohmann::json{{"status", "error"}, {"error", "missing goal"}}.dump());
+            return;
+        }
+        bool expected = false;
+        if (!busy_.compare_exchange_strong(expected, true)) {
+            if (send_)
+                send_(call_id, nlohmann::json{
+                    {"status", "busy"},
+                    {"summary", "Still working on the previous request."},
+                }.dump());
+            return;
+        }
+        auto cancel = std::make_shared<std::atomic<bool>>(false);
+        outstanding_.fetch_add(1);
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            cancel_ = cancel;
+        }
+        try {
+            std::lock_guard<std::mutex> worker_lock(worker_mu_);
+            if (stopping_.load()) {
+                busy_.store(false);
+                notify_done();
+                return;
+            }
+            if (worker_.joinable())
+                worker_.join();
+            worker_ = std::thread(&LiveBrain::worker, this, call_id, goal, cancel);
+        } catch (...) {
+            busy_.store(false);
+            notify_done();
+            if (send_)
+                send_(call_id, nlohmann::json{
+                    {"status", "error"},
+                    {"error", "failed to start delegated agent worker"},
+                }.dump());
+        }
+    }
+
+    void cancel()
+    {
+        std::shared_ptr<std::atomic<bool>> flag;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            flag = cancel_;
+        }
+        if (flag)
+            flag->store(true);
+        media::llm::path::abort_active_run();
+        media::llm::path::abort_active_speak();
+    }
+
+    void stop()
+    {
+        if (stopped_.exchange(true))
+            return;
+        stopping_.store(true);
+        cancel();
+        {
+            std::unique_lock<std::mutex> lock(done_mu_);
+            done_cv_.wait(lock, [this] { return outstanding_.load() == 0; });
+        }
+        std::lock_guard<std::mutex> worker_lock(worker_mu_);
+        if (worker_.joinable())
+            worker_.join();
+    }
+
+    void notify_done()
+    {
+        {
+            std::lock_guard<std::mutex> lock(done_mu_);
+            outstanding_.fetch_sub(1);
+        }
+        done_cv_.notify_all();
+    }
+
+private:
+    void worker(std::string call_id, std::string goal, std::shared_ptr<std::atomic<bool>> cancel)
+    {
+        nlohmann::json out;
+        try {
+            const std::string sid = media::llm::agent::session_get_or_create(session_id_);
+            media::llm::agent::Turn turn;
+            turn.user_prompt = std::move(goal);
+            turn.task_id = sid;
+            turn.cancel_signal = cancel;
+            turn.voice_request = true;
+            turn.source_log_session_id = sid;
+            turn.source_log_id = call_id;
+            if (request_.launch_resolved_ok)
+                media::llm::agent::launch::apply_launch_policy_to_turn(
+                    request_.launch_spec, request_.launch_resolved, turn);
+            {
+                const auto launch_overrides = media::runtime_settings::chat_launch_overrides();
+                if (launch_overrides.no_mcp_tools)
+                    turn.mcp_tools_enabled = false;
+                if (!turn.tool_policy_override_set) {
+                    std::string gerr;
+                    media::runtime_settings::apply_global_tool_policy_to_values(
+                        turn.disabled_path_tools, turn.mcp_tools_enabled, turn.disabled_mcp_servers, gerr);
+                }
+            }
+            media::llm::agent::session_load(sid, turn.memory_state, turn.recent_events, 20);
+            logger::debug("gpt-live brain session=" + sid);
+
+            nlohmann::json log_events = nlohmann::json::array();
+            media::llm::agent::EventCallback on_event =
+                [this, cancel, &log_events](const media::llm::agent::Event& e) {
+                    if (stopping_.load() || (cancel && cancel->load()))
+                        return false;
+                    media::llm::agent::append_agent_log_event(log_events, e);
+                    return !(stopping_.load() || (cancel && cancel->load()));
+                };
+            media::cli::ScopedIgnoreGlobalCancel ignore_global_cancel;
+
+            std::optional<media::llm::agent::AgentRunnerKind> external_runner;
+            if (!request_.launch_spec.runner.empty())
+                external_runner = media::llm::agent::parse_agent_runner_kind(request_.launch_spec.runner);
+            else if (const char* env = std::getenv("PM_LLM_AGENT_RUNNER")) {
+                if (*env)
+                    external_runner = media::llm::agent::parse_agent_runner_kind(env);
+            }
+
+            media::llm::agent::Result res;
+            if (external_runner
+                && *external_runner != media::llm::agent::AgentRunnerKind::Native
+                && media::llm::agent::agent_runner_kind_enabled(*external_runner)) {
+                media::llm::agent::AgentRunnerOptions ropt;
+                ropt.kind = *external_runner;
+                if (ropt.resume_id.empty())
+                    ropt.resume_id = media::llm::agent::external_session_lookup(sid, *external_runner);
+                res = media::llm::agent::run_agent_turn(turn, request_.brain, ropt, on_event);
+                const std::string ext_sess = media::llm::agent::extract_external_session_id(res);
+                if (!ext_sess.empty())
+                    media::llm::agent::external_session_store(sid, *external_runner, ext_sess);
+            } else {
+                res = media::llm::agent::run_turn(turn, request_.brain, on_event);
+            }
+
+            media::llm::agent::AgentRunLogWriteOptions log_opts;
+            log_opts.source = "gpt_live";
+            log_opts.run_id = call_id;
+            log_opts.agent_session_id = sid;
+            log_opts.runner = (external_runner && media::llm::agent::agent_runner_kind_enabled(*external_runner))
+                ? media::llm::agent::agent_runner_kind_name(*external_runner)
+                : "native";
+            log_opts.display_name = media::str_san::utf8_safe_ellipsize(turn.user_prompt, 64, "\u2026");
+            if (log_opts.display_name.empty())
+                log_opts.display_name = "live task";
+            media::llm::agent::persist_agent_run_log_json(
+                log_opts,
+                media::llm::agent::build_agent_run_log(log_opts, turn, request_.brain, log_events, res));
+
+            const bool cancelled = res.cancelled || (cancel && cancel->load());
+            if (!sid.empty() && (res.ok || cancelled || !res.final_text.empty())) {
+                nlohmann::json entry = nlohmann::json::object();
+                entry["ts"] = media::llm::agent::now_iso8601();
+                entry["user"] = media::str_san::utf8_safe_ellipsize(
+                    turn.user_prompt, pm::llm::k_session_memory_user_chars, "\u2026");
+                std::string spoken = media::str_san::utf8_safe_ellipsize(
+                    res.final_text, pm::llm::k_session_memory_asst_chars, "\u2026");
+                if (cancelled && !res.ok)
+                    spoken = spoken.empty() ? std::string("[stopped by the user]")
+                                            : spoken + " [stopped by the user]";
+                if (!spoken.empty())
+                    entry["assistant"] = std::move(spoken);
+                entry["mode"] = "gpt_live_agent";
+                media::llm::agent::session_append_turn(sid, entry);
+            }
+
+            if (cancelled && !res.ok) {
+                out["status"] = "cancelled";
+                out["summary"] = res.final_text;
+                out["note"] = "The user stopped this task. Tell them in one short sentence that it was stopped.";
+            } else {
+                out["status"] = res.ok ? "completed" : "error";
+                out["summary"] = res.final_text;
+                if (!res.ok && !res.error.empty())
+                    out["error"] = res.error;
+            }
+        } catch (const std::exception& e) {
+            out = nlohmann::json{{"status", "error"}, {"error", std::string("live brain: ") + e.what()}};
+        } catch (...) {
+            out = nlohmann::json{{"status", "error"}, {"error", "live brain failed"}};
+        }
+
+        busy_.store(false);
+        if (send_ && !stopping_.load()) {
+            try {
+                send_(call_id, out.dump());
+            } catch (...) {
+            }
+        }
+        notify_done();
+    }
+
+    const Request& request_;
+    SendResult send_;
+    std::string session_id_;
+    std::mutex mu_;
+    std::shared_ptr<std::atomic<bool>> cancel_;
+    std::atomic<bool> busy_{false};
+    std::atomic<bool> stopping_{false};
+    std::atomic<bool> stopped_{false};
+    std::atomic<int> outstanding_{0};
+    std::mutex done_mu_;
+    std::condition_variable done_cv_;
+    std::mutex worker_mu_;
+    std::thread worker_;
+};
 
 std::string marker_code;
 std::string fresh_marker_code()
@@ -57,16 +363,6 @@ std::string fresh_marker_code()
     for (char& c : code)
         c = static_cast<char>('0' + digit(device));
     return code;
-}
-
-std::filesystem::path status_path()
-{
-    return std::filesystem::temp_directory_path() / "tanit-gpt-live-status.json";
-}
-
-std::filesystem::path command_path()
-{
-    return std::filesystem::temp_directory_path() / "tanit-gpt-live-cmd.json";
 }
 
 bool pid_alive(unsigned long pid)
@@ -82,22 +378,31 @@ bool pid_alive(unsigned long pid)
     return ok && code == STILL_ACTIVE;
 }
 
-void write_json(const std::filesystem::path& path, const nlohmann::json& body)
+bool write_json(const std::filesystem::path& path, const nlohmann::json& body)
 {
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
     const auto tmp = path.string() + ".tmp";
+    const std::string text = body.dump(2);
     {
         FILE* file = nullptr;
         if (fopen_s(&file, tmp.c_str(), "wb") != 0 || !file)
-            return;
-        const std::string text = body.dump(2);
-        fwrite(text.data(), 1, text.size(), file);
-        fclose(file);
+            return false;
+        const size_t wrote = fwrite(text.data(), 1, text.size(), file);
+        const int closed = fclose(file);
+        if (wrote != text.size() || closed != 0) {
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
     }
     std::filesystem::rename(tmp, path, ec);
-    if (ec)
+    if (ec) {
         std::filesystem::copy_file(tmp, path, std::filesystem::copy_options::overwrite_existing, ec);
+        std::filesystem::remove(tmp, ec);
+        if (ec)
+            return false;
+    }
+    return std::filesystem::exists(path);
 }
 
 nlohmann::json read_json(const std::filesystem::path& path)
@@ -118,6 +423,91 @@ nlohmann::json read_json(const std::filesystem::path& path)
     } catch (...) {
         return {};
     }
+}
+
+bool is_command_file(const std::filesystem::path& path)
+{
+    const auto name = path.filename().string();
+    if (name == "cmd.json")
+        return true;
+    return name.rfind("cmd-", 0) == 0 && path.extension() == ".json";
+}
+
+bool enqueue_command(const nlohmann::json& body, std::string& err)
+{
+    static std::atomic<unsigned long> seq{0};
+    const auto stamp = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const auto name = "cmd-" + std::to_string(stamp) + "-"
+        + std::to_string(::GetCurrentProcessId()) + "-"
+        + std::to_string(seq.fetch_add(1) + 1) + ".json";
+    const auto path = runtime_dir() / name;
+    if (!write_json(path, body)) {
+        err = "could not write Live command";
+        return false;
+    }
+    return true;
+}
+
+void drop_stale_commands(std::filesystem::file_time_type started)
+{
+    std::error_code ec;
+    if (!std::filesystem::exists(runtime_dir(), ec))
+        return;
+    for (const auto& entry : std::filesystem::directory_iterator(runtime_dir(), ec)) {
+        if (ec || !entry.is_regular_file())
+            continue;
+        const auto path = entry.path();
+        const auto name = path.filename().string();
+        if (!is_command_file(path) && name.find(".json.claimed") == std::string::npos)
+            continue;
+        std::error_code time_ec;
+        const auto written = entry.last_write_time(time_ec);
+        if (!time_ec && written >= started)
+            continue;
+        std::filesystem::remove(path, ec);
+    }
+}
+
+std::vector<nlohmann::json> claim_commands()
+{
+    std::vector<std::filesystem::path> pending;
+    std::error_code ec;
+    if (!std::filesystem::exists(runtime_dir(), ec))
+        return {};
+    for (const auto& entry : std::filesystem::directory_iterator(runtime_dir(), ec)) {
+        if (ec || !entry.is_regular_file() || !is_command_file(entry.path()))
+            continue;
+        pending.push_back(entry.path());
+    }
+    std::sort(pending.begin(), pending.end());
+    std::vector<nlohmann::json> claimed;
+    for (const auto& path : pending) {
+        auto held = path;
+        held += ".claimed";
+        std::filesystem::rename(path, held, ec);
+        if (ec)
+            continue;
+        auto body = read_json(held);
+        std::filesystem::remove(held, ec);
+        if (body.is_object() && body.contains("cmd"))
+            claimed.push_back(std::move(body));
+    }
+    return claimed;
+}
+
+bool startup_stop_requested()
+{
+    bool stop = false;
+    for (auto& cmd : claim_commands()) {
+        if (cmd.value("cmd", std::string{}) == "stop") {
+            stop = true;
+            continue;
+        }
+        std::string err;
+        enqueue_command(cmd, err);
+    }
+    return stop;
 }
 
 std::string lower_copy(std::string s)
@@ -668,14 +1058,30 @@ std::string live_url(const std::string& base)
 }
 
 void note_event(const nlohmann::json& event, std::string& assistant, std::atomic<bool>& saw_marker,
-                std::atomic<bool>& remote_closed)
+                std::atomic<bool>& remote_closed, std::atomic<int>& usage_seconds,
+                std::string& closed_reason)
 {
     if (!event.is_object())
         return;
     const std::string type = event.value("type", std::string{});
+    if (type == "session.usage.updated") {
+        const auto usage = event.value("usage", nlohmann::json::object());
+        if (usage.contains("seconds") && usage["seconds"].is_number())
+            usage_seconds.store(static_cast<int>(usage["seconds"].get<double>()));
+        return;
+    }
     if (type == "session.closed") {
+        const auto usage = event.value("usage", nlohmann::json::object());
+        if (usage.contains("seconds") && usage["seconds"].is_number())
+            usage_seconds.store(static_cast<int>(usage["seconds"].get<double>()));
+        closed_reason = event.value("reason", std::string{});
         remote_closed.store(true);
-        std::cout << "\n[live] session.closed\n" << std::flush;
+        std::cout << "\n[live] session.closed";
+        if (usage_seconds.load() >= 0)
+            std::cout << " usage.seconds=" << usage_seconds.load();
+        if (!closed_reason.empty())
+            std::cout << " reason=" << closed_reason;
+        std::cout << "\n" << std::flush;
         return;
     }
     if (type == "session.output_transcript.delta" && event.contains("delta") && event["delta"].is_string()) {
@@ -690,12 +1096,32 @@ void note_event(const nlohmann::json& event, std::string& assistant, std::atomic
         const std::string dumped = event.dump();
         std::cout << "[live] " << dumped.substr(0, 500) << "\n" << std::flush;
     } else if (!type.empty() && type != "session.updated" && type != "session.usage.updated"
-               && type != "session.input_transcript.delta") {
+               && type != "session.input_transcript.delta"
+               && type != "session.started" && type != "session.resumed" && type != "session.paused"
+               && type != "session.delegation.created"
+               && type != "session.thinking.appended" && type != "session.instructions.appended"
+               && type != "session.commentary.appended"
+               && type != "session.input_audio.muted" && type != "session.input_audio.unmuted") {
         std::cout << "[live] " << type << "\n" << std::flush;
     }
 }
 
 } // namespace
+
+std::filesystem::path runtime_dir()
+{
+    return media::settings::get_config_dir() / "gpt-live";
+}
+
+std::filesystem::path status_path()
+{
+    return runtime_dir() / "status.json";
+}
+
+std::filesystem::path command_path()
+{
+    return runtime_dir() / "cmd.json";
+}
 
 int request_video(const std::string& state, const std::string& input, std::string& err)
 {
@@ -707,15 +1133,29 @@ int request_video(const std::string& state, const std::string& input, std::strin
     nlohmann::json cmd{{"cmd", "video"}, {"video", which}};
     if (!input.empty())
         cmd["input"] = input;
-    write_json(command_path(), cmd);
+    if (!enqueue_command(cmd, err))
+        return 1;
     std::cout << "llm agent --live-video: " << which << "\n";
+    return 0;
+}
+
+int request_mute(const std::string& state, std::string& err)
+{
+    const std::string which = lower_copy(state);
+    if (which != "on" && which != "off") {
+        err = "mute state must be on or off";
+        return 1;
+    }
+    if (!enqueue_command({{"cmd", "mute"}, {"mute", which}}, err))
+        return 1;
+    std::cout << "llm agent --live-mute: " << which << "\n";
     return 0;
 }
 
 int request_stop(std::string& err)
 {
-    (void)err;
-    write_json(command_path(), {{"cmd", "stop"}});
+    if (!enqueue_command({{"cmd", "stop"}}, err))
+        return 1;
     std::cout << "llm agent --live-stop: signal sent\n";
     return 0;
 }
@@ -748,6 +1188,8 @@ int print_status(bool as_json, std::string& err)
               << "audio: " << body.value("audio", std::string{}) << "\n"
               << "offer_video: " << (body.value("offer_video", false) ? "yes" : "no") << "\n"
               << "answer_video: " << (body.value("answer_video", false) ? "yes" : "no") << "\n";
+    if (body.contains("usage_seconds") && body["usage_seconds"].is_number())
+        std::cout << "usage.seconds: " << body["usage_seconds"].get<int>() << "\n";
     return 0;
 }
 
@@ -757,6 +1199,8 @@ int run(const Request& request, std::string& err)
         err = "no OpenAI API key. Pass --preset OpenAI or --api-key";
         return 1;
     }
+    const auto session_started_at = std::filesystem::file_time_type::clock::now();
+    drop_stale_commands(session_started_at);
     const HRESULT com = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool com_owned = com == S_OK || com == S_FALSE;
 
@@ -927,10 +1371,47 @@ int run(const Request& request, std::string& err)
 
     auto events = peer->createDataChannel("oai-events");
     std::string assistant;
+    std::string user_said;
+    std::mutex transcript_mu;
+    std::mutex event_mu;
+    std::atomic<int> event_seq{0};
     std::atomic<bool> saw_marker{false};
     std::atomic<bool> session_started{false};
     std::atomic<bool> remote_closed{false};
+    std::atomic<bool> sharing{video_on};
+    std::atomic<bool> share_dirty{true};
+    std::atomic<bool> mic_muted{false};
+    std::atomic<bool> mute_dirty{false};
+    std::atomic<int> usage_seconds{-1};
+    std::string closed_reason;
     std::string session_id;
+    auto send_live = [&](nlohmann::json body) {
+        if (!events->isOpen())
+            return;
+        if (!body.contains("event_id"))
+            body["event_id"] = "tanit-" + std::to_string(event_seq.fetch_add(1) + 1);
+        std::lock_guard<std::mutex> lock(event_mu);
+        try {
+            events->send(body.dump());
+        } catch (const std::exception& ex) {
+            logger::warn(std::string("gpt-live event: ") + ex.what());
+        }
+    };
+    auto announce_share = [&](bool on) {
+        send_live({
+            {"type", "session.thinking.append"},
+            {"delegation_id", nullptr},
+            {"content", on ? k_share_on_think : k_share_off_think},
+        });
+        send_live({
+            {"type", "session.instructions.append"},
+            {"delegation_id", nullptr},
+            {"content", on ? k_share_on_instr : k_share_off_instr},
+        });
+        logger::debug(std::string("gpt-live share ") + (on ? "on" : "off"));
+    };
+
+    std::unique_ptr<LiveBrain> brain;
     events->onMessage(nullptr, [&](std::string message) {
         nlohmann::json event;
         try {
@@ -938,11 +1419,62 @@ int run(const Request& request, std::string& err)
         } catch (...) {
             return;
         }
-        if (event.is_object() && event.value("type", std::string{}) == "session.started") {
+        if (!event.is_object())
+            return;
+        const std::string type = event.value("type", std::string{});
+        if (type == "session.started" || type == "session.resumed") {
             session_started.store(true);
-            std::cout << "\n[live] session.started\n" << std::flush;
+            share_dirty.store(true);
+            if (mic_muted.load())
+                mute_dirty.store(true);
+            std::cout << "\n[live] " << type << "\n" << std::flush;
         }
-        note_event(event, assistant, saw_marker, remote_closed);
+        if (type == "session.paused")
+            std::cout << "\n[live] session.paused\n" << std::flush;
+        if (type == "session.input_transcript.delta" && event.contains("delta") && event["delta"].is_string()) {
+            std::lock_guard<std::mutex> lock(transcript_mu);
+            user_said = clip_tail(user_said + event["delta"].get<std::string>(), k_transcript_keep);
+        }
+        if (type == "session.delegation.created") {
+            const auto delegation = event.value("delegation", nlohmann::json::object());
+            const std::string id = delegation.value("id", std::string{});
+            const std::string target = delegation.value("target", std::string{"client"});
+            if (!id.empty() && target == "client") {
+                send_live({
+                    {"type", "session.thinking.append"},
+                    {"delegation_id", id},
+                    {"content", "Working on that."},
+                });
+                std::string goal;
+                {
+                    std::lock_guard<std::mutex> lock(transcript_mu);
+                    goal = "The user is on a live voice call. Handle their latest request.\n";
+                    if (!user_said.empty())
+                        goal += "User: " + user_said + "\n";
+                    if (!assistant.empty())
+                        goal += "Assistant: " + assistant + "\n";
+                }
+                logger::debug("gpt-live delegation " + id);
+                if (brain)
+                    brain->handle(id, goal);
+                else
+                    send_live({
+                        {"type", "session.commentary.append"},
+                        {"delegation_id", id},
+                        {"content", "I cannot run that task from this session."},
+                    });
+            }
+        }
+        std::string assistant_copy;
+        {
+            std::lock_guard<std::mutex> lock(transcript_mu);
+            assistant_copy = assistant;
+        }
+        note_event(event, assistant_copy, saw_marker, remote_closed, usage_seconds, closed_reason);
+        if (type == "session.output_transcript.delta") {
+            std::lock_guard<std::mutex> lock(transcript_mu);
+            assistant = clip_tail(std::move(assistant_copy), k_transcript_keep);
+        }
     });
 
     std::mutex gather_mu;
@@ -957,8 +1489,22 @@ int run(const Request& request, std::string& err)
     });
     peer->setLocalDescription(rtc::Description::Type::Offer);
     {
-        std::unique_lock<std::mutex> lock(gather_mu);
-        gather_cv.wait_for(lock, std::chrono::seconds(8), [&] { return gathered; });
+        const auto gather_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while (std::chrono::steady_clock::now() < gather_deadline) {
+            if (startup_stop_requested() || media::cli::cancel_requested()) {
+                err = "stopped during startup";
+                audio.stop();
+                if (frames)
+                    frames->stop();
+                if (com_owned)
+                    ::CoUninitialize();
+                return 1;
+            }
+            std::unique_lock<std::mutex> lock(gather_mu);
+            if (gathered)
+                break;
+            gather_cv.wait_for(lock, std::chrono::milliseconds(50), [&] { return gathered; });
+        }
     }
     auto local = peer->localDescription();
     if (!local) {
@@ -989,10 +1535,17 @@ int run(const Request& request, std::string& err)
     nlohmann::json session{
         {"model", model},
         {"instructions", request.instructions.empty()
-            ? "Be concise. Describe a live video only while it is being shared."
+            ? "Be concise. Describe a live video only while it is being shared. "
+              "Ask the backend when the user wants files, apps, or other work done."
             : request.instructions},
-        {"delegation", {{"type", "client"}}},
+        {"delegation", {{"type", request.delegation.empty() ? "client" : request.delegation}}},
+        {"speech_eagerness", normalize_eagerness(request.speech_eagerness)},
     };
+    const int idle_timeout_s = clamp_idle_timeout(request.idle_timeout_s);
+    if (idle_timeout_s > 0) {
+        session["idle_timeout_s"] = idle_timeout_s;
+        session["wake_policy"] = {{"type", "speech"}};
+    }
     if (!look.empty()) {
         session["input"] = nlohmann::json::array({
             {{"type", "message"}, {"role", "developer"}, {"content", nlohmann::json::array({
@@ -1005,6 +1558,15 @@ int run(const Request& request, std::string& err)
     const nlohmann::json payload{{"session", session}, {"transport", {{"type", "webrtc"}, {"sdp", offer}}}};
     long http = 0;
     std::string response;
+    if (startup_stop_requested() || media::cli::cancel_requested()) {
+        err = "stopped during startup";
+        audio.stop();
+        if (frames)
+            frames->stop();
+        if (com_owned)
+            ::CoUninitialize();
+        return 1;
+    }
     if (!post_session(live_url(request.base_url), request.api_key, payload.dump(), http, response, err)) {
         audio.stop();
         if (frames)
@@ -1056,7 +1618,37 @@ int run(const Request& request, std::string& err)
               << "  source       : " << source_desc << "\n"
               << "  offer_video  : " << (offer_video ? "yes" : "no") << "\n"
               << "  answer_video : " << (answer_video ? "yes" : "no") << "\n"
+              << "  eagerness    : " << normalize_eagerness(request.speech_eagerness) << "\n"
+              << "  idle         : " << (idle_timeout_s > 0 ? std::to_string(idle_timeout_s) + "s" : "off") << "\n"
               << std::flush;
+
+    if (!request.brain.api_key.empty()) {
+        brain = std::make_unique<LiveBrain>(
+            request,
+            [&](const std::string& call_id, const std::string& output_json) {
+                nlohmann::json out;
+                try {
+                    out = nlohmann::json::parse(output_json);
+                } catch (...) {
+                    out = {{"status", "error"}, {"error", "agent result was not JSON"}};
+                }
+                std::string spoken = out.value("summary", std::string{});
+                if (spoken.empty())
+                    spoken = out.value("note", std::string{});
+                if (spoken.empty())
+                    spoken = out.value("error", std::string{});
+                if (spoken.empty())
+                    spoken = out.value("status", std::string{"The task finished."});
+                send_live({
+                    {"type", "session.commentary.append"},
+                    {"delegation_id", call_id},
+                    {"content", clip_append(std::move(spoken))},
+                });
+            });
+        logger::debug("gpt-live brain ready");
+    } else {
+        logger::debug("gpt-live brain skipped: no text agent key");
+    }
 
     auto publish = [&](const std::string& video_state) {
         write_json(status_path(), {
@@ -1065,11 +1657,13 @@ int run(const Request& request, std::string& err)
             {"model", model},
             {"session", session_id},
             {"video", video_state},
+            {"muted", mic_muted.load()},
             {"device", source_desc},
             {"audio", audio_kind},
             {"offer_video", offer_video},
             {"answer_video", answer_video},
             {"saw_marker", saw_marker.load()},
+            {"usage_seconds", usage_seconds.load()},
         });
     };
     publish(video_on ? "on" : "off");
@@ -1101,27 +1695,36 @@ int run(const Request& request, std::string& err)
         ? clock0 + std::chrono::seconds(request.seconds)
         : std::chrono::steady_clock::time_point::max();
 
-    std::error_code remove_ec;
-    std::filesystem::remove(command_path(), remove_ec);
-
     while (!stop.load() && !remote_closed.load()) {
         if (media::cli::cancel_requested())
             break;
         if (request.seconds > 0 && std::chrono::steady_clock::now() >= deadline)
             break;
-        if (const auto cmd = read_json(command_path()); cmd.is_object() && cmd.contains("cmd")) {
-            std::filesystem::remove(command_path(), remove_ec);
-            if (cmd.value("cmd", std::string{}) == "stop")
+        for (const auto& cmd : claim_commands()) {
+            if (cmd.value("cmd", std::string{}) == "stop") {
+                stop.store(true);
                 break;
+            }
+            if (cmd.value("cmd", std::string{}) == "mute") {
+                const std::string state = cmd.value("mute", std::string{});
+                if (state == "on" || state == "off") {
+                    mic_muted.store(state == "on");
+                    mute_dirty.store(true);
+                    std::cout << "\n[live] mic " << (state == "on" ? "muted" : "open") << "\n" << std::flush;
+                    publish(video_on ? "on" : "off");
+                }
+            }
             if (cmd.value("cmd", std::string{}) == "video") {
                 const std::string state = cmd.value("video", std::string{});
                 if (state == "off") {
                     video_on = false;
+                    sharing.store(false);
                     std::string why;
                     attach_source("", why);
                     encoder.close();
                     enc_w = 0;
                     std::cout << "\n[live] video off\n" << std::flush;
+                    share_dirty.store(true);
                 } else if (state == "on") {
                     const std::string next = cmd.value("input", video_input);
                     std::string why;
@@ -1130,34 +1733,45 @@ int run(const Request& request, std::string& err)
                     if (!next.empty() && attach_source(next, why)) {
                         video_input = next;
                         video_on = true;
+                        sharing.store(true);
                         std::cout << "\n[live] video on " << source_desc << "\n" << std::flush;
                     } else {
                         video_on = false;
+                        sharing.store(false);
                         source_desc = "(off)";
                         std::cout << "\n[live] video attach failed: "
                                   << (why.empty() ? "no source" : why) << "\n" << std::flush;
                     }
+                    share_dirty.store(true);
                 }
                 publish(video_on ? "on" : "off");
             }
         }
 
+        if (events->isOpen() && session_started.load() && share_dirty.exchange(false))
+            announce_share(sharing.load());
+
+        if (events->isOpen() && session_started.load() && mute_dirty.exchange(false)) {
+            send_live({
+                {"type", mic_muted.load() ? "session.input_audio.mute" : "session.input_audio.unmute"},
+            });
+            logger::debug(std::string("gpt-live mic ") + (mic_muted.load() ? "mute" : "unmute"));
+        }
+
         if (request.marker && events->isOpen() && session_started.load() && !prompted) {
             prompted = true;
-            try {
-                events->send(nlohmann::json{
-                    {"type", "session.instructions.append"},
-                    {"event_id", "tanit-look"},
-                    {"delegation_id", nullptr},
-                    {"content", k_marker_ask}
-                }.dump());
-            } catch (const std::exception& ex) {
-                logger::warn(std::string("gpt-live instructions: ") + ex.what());
-            }
+            send_live({
+                {"type", "session.instructions.append"},
+                {"event_id", "tanit-look"},
+                {"delegation_id", nullptr},
+                {"content", k_marker_ask},
+            });
         }
 
         int got = audio.pull(chunk.data(), opus_frames, 5);
         if (got > 0 && audio_track->isOpen()) {
+            if (mic_muted.load())
+                std::fill(chunk.begin(), chunk.begin() + static_cast<size_t>(got) * 2, static_cast<std::int16_t>(0));
             pcm.insert(pcm.end(), chunk.begin(), chunk.begin() + static_cast<size_t>(got) * 2);
             while (static_cast<int>(pcm.size()) >= opus_frames * 2) {
                 auto packet = opus.encode(pcm.data(), static_cast<size_t>(opus_frames) * 2);
@@ -1245,18 +1859,25 @@ int run(const Request& request, std::string& err)
         ::Sleep(5);
     }
 
-    if (!remote_closed.load() && events->isOpen()) {
-        try {
-            events->send(nlohmann::json({{"type", "session.close"}}).dump());
-        } catch (...) {
-        }
+    if (brain) {
+        brain->stop();
+        brain.reset();
     }
+    if (!remote_closed.load() && events->isOpen())
+        send_live({{"type", "session.close"}});
+    const auto close_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (!remote_closed.load() && std::chrono::steady_clock::now() < close_deadline)
+        ::Sleep(20);
+    if (!remote_closed.load())
+        std::cout << "\n[live] session.closed not observed; usage unconfirmed\n" << std::flush;
     publish("closed");
     write_json(status_path(), {
         {"active", false},
         {"pid", 0},
         {"saw_marker", saw_marker.load()},
         {"session", session_id},
+        {"usage_seconds", usage_seconds.load()},
+        {"reason", closed_reason},
     });
     retire_video();
     audio.stop();
@@ -1271,6 +1892,7 @@ int run(const Request& request, std::string& err)
     std::cout << "\nllm agent --live: stopped"
               << (frames_sent ? " frames=" + std::to_string(frames_sent) : "")
               << (played->load() ? " played=" + std::to_string(played->load()) : "")
+              << (usage_seconds.load() >= 0 ? " usage.seconds=" + std::to_string(usage_seconds.load()) : "")
               << "\n" << std::flush;
     if (request.marker && !saw_marker.load()) {
         err = "marker was not read";
@@ -1284,12 +1906,29 @@ int run(const Request& request, std::string& err)
 #else
 
 namespace media::llm::gpt_live {
+std::filesystem::path runtime_dir()
+{
+    return {};
+}
+std::filesystem::path status_path()
+{
+    return {};
+}
+std::filesystem::path command_path()
+{
+    return {};
+}
 int run(const Request&, std::string& err)
 {
     err = "GPT-Live requires FEATURE_GPT_LIVE on Windows";
     return 1;
 }
 int request_video(const std::string&, const std::string&, std::string& err)
+{
+    err = "GPT-Live requires FEATURE_GPT_LIVE on Windows";
+    return 1;
+}
+int request_mute(const std::string&, std::string& err)
 {
     err = "GPT-Live requires FEATURE_GPT_LIVE on Windows";
     return 1;

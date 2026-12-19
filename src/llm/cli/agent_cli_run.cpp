@@ -221,11 +221,15 @@ int pm_image_cmd_llm_agent(CLI::App& app, PmImageCliState& st,
 #endif
 
 #if defined(FEATURE_GPT_LIVE) && FEATURE_GPT_LIVE
-    if (st.ag_live_stop || st.ag_live_status || (!st.ag_live_video.empty() && !st.ag_live)) {
+    if (st.ag_live_stop || st.ag_live_status
+        || (!st.ag_live_video.empty() && !st.ag_live)
+        || (!st.ag_live_mute.empty() && !st.ag_live)) {
         std::string live_err;
         int live_rc = 0;
         if (st.ag_live_stop)
             live_rc = media::llm::gpt_live::request_stop(live_err);
+        else if (!st.ag_live_mute.empty())
+            live_rc = media::llm::gpt_live::request_mute(st.ag_live_mute, live_err);
         else if (!st.ag_live_video.empty())
             live_rc = media::llm::gpt_live::request_video(st.ag_live_video, st.ag_live_video_input, live_err);
         else
@@ -339,8 +343,16 @@ int pm_image_cmd_llm_agent(CLI::App& app, PmImageCliState& st,
     }
 #  endif
 #  if defined(FEATURE_GPT_LIVE) && FEATURE_GPT_LIVE
-    if (st.ag_live && !st.ag_dry)
+    if (st.ag_live && !st.ag_dry) {
+#if defined(PM_CLI_CONSENT_UI) && PM_CLI_CONSENT_UI
+        ConsentSurfaceScope::ReviewFn live_review_fn =
+            make_consent_review_fn(st, launch_resolved.provider);
+        const ConsentSurfaceScope live_consent_surface(
+            resolve_consent_ui_for_launch(st.ag_consent_ui, launch_resolved),
+            st.ag_consent_owner, std::move(live_review_fn));
+#endif
         return cmd_llm_agent_live(st, launch_resolved.provider, launch_resolved.chat_settings);
+    }
 #  endif
     // Mic mode: --prompt is used as optional system context, not the user prompt.
     if (st.ag_mic) {
@@ -1261,16 +1273,16 @@ int pm_image_cmd_llm_agent(CLI::App& app, PmImageCliState& st,
             return 0;
         }
 
-        std::cout << "> " << std::flush;
         std::string next_prompt;
-        if (!std::getline(std::cin, next_prompt)) {
-            if (st.ag_scheduler)
-                return run_scheduler_blocking(prov, st.ag_scheduler_timeout_s,
-                                              st.ag_scheduler_exit_when_idle);
-            return 0;
-        }
-        if (next_prompt.find_first_not_of(" \t\r\n") == std::string::npos)
-            continue;
+        do {
+            std::cout << "> " << std::flush;
+            if (!std::getline(std::cin, next_prompt)) {
+                if (st.ag_scheduler)
+                    return run_scheduler_blocking(prov, st.ag_scheduler_timeout_s,
+                                                  st.ag_scheduler_exit_when_idle);
+                return 0;
+            }
+        } while (next_prompt.find_first_not_of(" \t\r\n") == std::string::npos);
         if (hud.active())
             hud.busy("working");
         current_prompt = std::move(next_prompt);

@@ -901,9 +901,61 @@ int cmd_llm_agent_live(PmImageCliState& st,
                        const media::runtime_settings::ChatProviderSettings& chat)
 {
     media::llm::gpt_live::Request req;
-    req.api_key = !st.ag_api_key.empty() ? st.ag_api_key : prov.api_key;
-    req.base_url = !st.ag_base_url.empty() ? st.ag_base_url : prov.base_url;
-    req.voice = chat.realtime_voice;
+    const bool live_router_ok = chat.router == "openai" || chat.router == "tanit" || chat.router == "custom";
+    const std::string router = !st.ag_router.empty()
+        ? st.ag_router
+        : (!chat.live_router.empty()
+            ? chat.live_router
+            : (live_router_ok ? chat.router : std::string(pm::llm::k_default_live_router)));
+    req.api_key = st.ag_api_key;
+    req.base_url = st.ag_base_url;
+    if (req.api_key.empty() || req.base_url.empty()) {
+        std::string key = req.api_key;
+        std::string base = req.base_url;
+        if (router == prov.router) {
+            if (key.empty())
+                key = prov.api_key;
+            if (base.empty())
+                base = prov.base_url;
+        }
+        media::runtime_settings::merge_provider_credentials(router, false, key, base);
+        if (req.api_key.empty())
+            req.api_key = std::move(key);
+        if (req.base_url.empty())
+            req.base_url = std::move(base);
+    }
+    req.voice = !chat.live_voice.empty() ? chat.live_voice : chat.realtime_voice;
+    req.delegation = chat.live_delegation.empty()
+        ? std::string(pm::llm::k_default_live_delegation)
+        : chat.live_delegation;
+    if (req.delegation != "client") {
+        logger::warn("llm agent --live: responses delegation is not wired; using client");
+        req.delegation = "client";
+    }
+    req.speech_eagerness = !st.ag_live_eagerness.empty()
+        ? st.ag_live_eagerness
+        : (!chat.live_speech_eagerness.empty()
+            ? chat.live_speech_eagerness
+            : std::string(pm::llm::k_default_live_speech_eagerness));
+    req.idle_timeout_s = st.ag_live_idle >= 0 ? st.ag_live_idle : chat.live_idle_timeout_s;
+    {
+        media::llm::agent::launch::AgentLaunchSpec brain_spec =
+            media::llm::agent::cliopt::launch_spec_from(agent_cli_options_from(st));
+        brain_spec.router.clear();
+        brain_spec.model.clear();
+        brain_spec.api_key.clear();
+        brain_spec.base_url.clear();
+        brain_spec.api_mode = "responses";
+        std::string berr;
+        if (media::llm::agent::launch::resolve_agent_launch(brain_spec, req.launch_resolved, berr)) {
+            req.brain = req.launch_resolved.provider;
+            req.launch_spec = std::move(brain_spec);
+            req.launch_resolved_ok = true;
+        } else {
+            req.brain = prov;
+            logger::debug("llm agent --live: brain resolve failed: " + berr);
+        }
+    }
     req.instructions.clear();
     req.prompt = st.ag_prompt;
     req.video_input = st.ag_live_video_input;
@@ -918,8 +970,22 @@ int cmd_llm_agent_live(PmImageCliState& st,
     req.json = st.ag_json;
     if (!st.ag_model.empty())
         req.model = st.ag_model;
-    else if (prov.model.find("gpt-live") != std::string::npos)
+    else if (!chat.live_model.empty())
+        req.model = chat.live_model;
+    else if (prov.model.find("gpt-live") != std::string::npos || prov.model == "tanit-live")
         req.model = prov.model;
+    else if (router == "tanit" || router == "pixlwiz")
+        req.model = pm::llm::k_default_live_model_tanit;
+    else
+        req.model = pm::llm::k_default_live_model;
+    logger::debug("llm agent --live: router=" + router
+                  + " model=" + req.model
+                  + " voice=" + (req.voice.empty() ? "(default)" : req.voice)
+                  + " delegation=" + req.delegation
+                  + " eagerness=" + req.speech_eagerness
+                  + " idle=" + std::to_string(req.idle_timeout_s)
+                  + " brain=" + (req.brain.model.empty() ? "(preset)" : req.brain.model)
+                  + " base=" + (req.base_url.empty() ? "(openai)" : req.base_url));
     std::string err;
     const int rc = media::llm::gpt_live::run(req, err);
     if (rc != 0 && !err.empty())
