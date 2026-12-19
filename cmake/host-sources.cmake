@@ -174,6 +174,9 @@ function(pm_llm_sources group out_var)
       "${_s}/cli/agent_cli_run.cpp"
       "${_s}/cli/agent_cli_register.cpp"
       ${_pm_node_agent})
+    if(FEATURE_GPT_LIVE AND WIN32)
+      list(APPEND _files "${_s}/gpt_live_session.cpp")
+    endif()
   elseif(group STREQUAL "cli-server-options")
     set(_files "${_s}/server_options_cli.cpp")
   elseif(group STREQUAL "run")

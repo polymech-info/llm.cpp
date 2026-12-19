@@ -85,6 +85,9 @@ namespace fs = std::filesystem;
 #include <functional>
 #endif
 
+#if defined(FEATURE_GPT_LIVE) && FEATURE_GPT_LIVE
+#include "llm/gpt_live_session.hpp"
+#endif
 #if defined(FEATURE_STT) && FEATURE_STT
 #include "core/audio.hpp"
 #include "audio_constants.hpp"
@@ -891,6 +894,39 @@ int cmd_llm_agent_realtime(PmImageCliState& st,
     return result == 2 ? 130 : 0;
 }
 #endif // FEATURE_REALTIME
+
+#if defined(FEATURE_GPT_LIVE) && FEATURE_GPT_LIVE
+int cmd_llm_agent_live(PmImageCliState& st,
+                       const media::llm::agent::ProviderSettings& prov,
+                       const media::runtime_settings::ChatProviderSettings& chat)
+{
+    media::llm::gpt_live::Request req;
+    req.api_key = !st.ag_api_key.empty() ? st.ag_api_key : prov.api_key;
+    req.base_url = !st.ag_base_url.empty() ? st.ag_base_url : prov.base_url;
+    req.voice = chat.realtime_voice;
+    req.instructions.clear();
+    req.prompt = st.ag_prompt;
+    req.video_input = st.ag_live_video_input;
+    req.video_on = !req.video_input.empty();
+    req.marker = st.ag_live_marker;
+    req.audio_source = st.ag_input_source.empty() ? "mic" : st.ag_input_source;
+    req.mic_device = st.ag_mic_input;
+    req.desktop_device = st.ag_desktop_device;
+    req.mic_gain = st.ag_mic_gain;
+    req.desktop_gain = st.ag_desktop_gain;
+    req.seconds = st.ag_live_seconds;
+    req.json = st.ag_json;
+    if (!st.ag_model.empty())
+        req.model = st.ag_model;
+    else if (prov.model.find("gpt-live") != std::string::npos)
+        req.model = prov.model;
+    std::string err;
+    const int rc = media::llm::gpt_live::run(req, err);
+    if (rc != 0 && !err.empty())
+        logger::error("llm agent --live: " + err);
+    return rc;
+}
+#endif
 
 #endif // FEATURE_STT
 } // namespace pm_llm_agent_cli

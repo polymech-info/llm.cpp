@@ -1,0 +1,1309 @@
+#include "llm/gpt_live_session.hpp"
+#include "llm/gpt_live_nv12.hpp"
+
+#if defined(_WIN32) && defined(FEATURE_GPT_LIVE) && FEATURE_GPT_LIVE
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mftransform.h>
+#include <mferror.h>
+#include <codecapi.h>
+#include <wmcodecdsp.h>
+#include <curl/curl.h>
+
+#include <rtc/rtc.hpp>
+
+#include "core/cli_cancel.hpp"
+#include "logging/logger.h"
+#include "pm/audio/devices.hpp"
+#include "pm/audio/opus_stream.hpp"
+#include "pm/audio/sink_host.hpp"
+#include "pm/audio/source_host.hpp"
+#include "pm/video/frame.hpp"
+#include "pm/video/frame_source.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <mutex>
+#include <random>
+#include <thread>
+
+namespace media::llm::gpt_live {
+namespace {
+
+constexpr int k_fps = 15;
+constexpr int k_max_w = 1280;
+constexpr int k_max_h = 720;
+constexpr char k_marker_ask[] =
+    "Read the six digits on the display in order. If you cannot see them, say so.";
+
+std::string marker_code;
+std::string fresh_marker_code()
+{
+    std::uniform_int_distribution<int> digit(0, 9);
+    std::random_device device;
+    std::string code(6, '0');
+    for (char& c : code)
+        c = static_cast<char>('0' + digit(device));
+    return code;
+}
+
+std::filesystem::path status_path()
+{
+    return std::filesystem::temp_directory_path() / "tanit-gpt-live-status.json";
+}
+
+std::filesystem::path command_path()
+{
+    return std::filesystem::temp_directory_path() / "tanit-gpt-live-cmd.json";
+}
+
+bool pid_alive(unsigned long pid)
+{
+    if (pid == 0)
+        return false;
+    HANDLE process = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process)
+        return false;
+    DWORD code = 0;
+    const BOOL ok = ::GetExitCodeProcess(process, &code);
+    ::CloseHandle(process);
+    return ok && code == STILL_ACTIVE;
+}
+
+void write_json(const std::filesystem::path& path, const nlohmann::json& body)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    const auto tmp = path.string() + ".tmp";
+    {
+        FILE* file = nullptr;
+        if (fopen_s(&file, tmp.c_str(), "wb") != 0 || !file)
+            return;
+        const std::string text = body.dump(2);
+        fwrite(text.data(), 1, text.size(), file);
+        fclose(file);
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec)
+        std::filesystem::copy_file(tmp, path, std::filesystem::copy_options::overwrite_existing, ec);
+}
+
+nlohmann::json read_json(const std::filesystem::path& path)
+{
+    FILE* file = nullptr;
+    if (fopen_s(&file, path.string().c_str(), "rb") != 0 || !file)
+        return {};
+    std::string text;
+    char buf[4096];
+    size_t n = 0;
+    while ((n = fread(buf, 1, sizeof(buf), file)) > 0)
+        text.append(buf, n);
+    fclose(file);
+    if (text.empty())
+        return {};
+    try {
+        return nlohmann::json::parse(text);
+    } catch (...) {
+        return {};
+    }
+}
+
+std::string lower_copy(std::string s)
+{
+    for (char& c : s)
+        c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+bool contains_ci(const std::string& hay, const char* needle)
+{
+    return lower_copy(hay).find(lower_copy(needle)) != std::string::npos;
+}
+
+std::string pick_device(const std::vector<pm::audio::DeviceInfo>& devices, const std::string& needle)
+{
+    if (devices.empty())
+        return {};
+    if (!needle.empty()) {
+        for (const auto& device : devices)
+            if (device.name == needle)
+                return device.name;
+        const std::string want = lower_copy(needle);
+        for (const auto& device : devices)
+            if (lower_copy(device.name).find(want) != std::string::npos)
+                return device.name;
+        return {};
+    }
+    for (const auto& device : devices)
+        if (device.is_default)
+            return device.name;
+    return devices.front().name;
+}
+
+size_t curl_write(char* ptr, size_t size, size_t nmemb, void* userdata)
+{
+    auto* out = static_cast<std::string*>(userdata);
+    out->append(ptr, size * nmemb);
+    return size * nmemb;
+}
+
+bool post_session(const std::string& url, const std::string& api_key, const std::string& body,
+                  long& http, std::string& response, std::string& err)
+{
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        err = "curl_easy_init failed";
+        return false;
+    }
+    struct curl_slist* headers = nullptr;
+    const std::string auth = "Authorization: Bearer " + api_key;
+    headers = curl_slist_append(headers, auth.c_str());
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    const CURLcode rc = curl_easy_perform(curl);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    if (rc != CURLE_OK) {
+        err = curl_easy_strerror(rc);
+        return false;
+    }
+    return true;
+}
+
+int even_down(int value, int cap)
+{
+    if (value < 2)
+        return 2;
+    if (value > cap)
+        value = cap;
+    return value & ~1;
+}
+
+void fit_size(int src_w, int src_h, int& dst_w, int& dst_h)
+{
+    dst_w = src_w;
+    dst_h = src_h;
+    if (dst_w > k_max_w || dst_h > k_max_h) {
+        const double sx = static_cast<double>(k_max_w) / static_cast<double>(src_w);
+        const double sy = static_cast<double>(k_max_h) / static_cast<double>(src_h);
+        const double s = sx < sy ? sx : sy;
+        dst_w = static_cast<int>(src_w * s);
+        dst_h = static_cast<int>(src_h * s);
+    }
+    dst_w = even_down(dst_w, k_max_w);
+    dst_h = even_down(dst_h, k_max_h);
+}
+
+std::vector<std::uint8_t> to_length_prefixed(const std::uint8_t* data, size_t size)
+{
+    const bool annex_b = size >= 4
+        && ((data[0] == 0 && data[1] == 0 && data[2] == 1)
+            || (data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1));
+    if (!annex_b)
+        return {data, data + size};
+    std::vector<std::uint8_t> out;
+    size_t i = 0;
+    while (i + 3 < size) {
+        size_t start = std::string::npos;
+        size_t mark = 0;
+        for (size_t j = i; j + 3 < size; ++j) {
+            if (data[j] == 0 && data[j + 1] == 0 && data[j + 2] == 1) {
+                start = j + 3;
+                mark = 3;
+                break;
+            }
+            if (j + 4 < size && data[j] == 0 && data[j + 1] == 0 && data[j + 2] == 0 && data[j + 3] == 1) {
+                start = j + 4;
+                mark = 4;
+                break;
+            }
+        }
+        if (start == std::string::npos)
+            break;
+        size_t next = size;
+        for (size_t j = start; j + 3 < size; ++j) {
+            if (data[j] == 0 && data[j + 1] == 0 && (data[j + 2] == 1
+                    || (j + 4 < size && data[j + 2] == 0 && data[j + 3] == 1))) {
+                next = j;
+                break;
+            }
+        }
+        (void)mark;
+        const size_t nal = next - start;
+        if (nal == 0) {
+            i = start;
+            continue;
+        }
+        const std::uint32_t be = static_cast<std::uint32_t>(nal);
+        out.push_back(static_cast<std::uint8_t>((be >> 24) & 0xff));
+        out.push_back(static_cast<std::uint8_t>((be >> 16) & 0xff));
+        out.push_back(static_cast<std::uint8_t>((be >> 8) & 0xff));
+        out.push_back(static_cast<std::uint8_t>(be & 0xff));
+        out.insert(out.end(), data + start, data + next);
+        i = next;
+    }
+    return out;
+}
+
+class H264Encoder {
+public:
+    ~H264Encoder() { close(); }
+
+    bool open(int width, int height, int fps, std::string& err)
+    {
+        close();
+        width_ = width;
+        height_ = height;
+        const HRESULT started = ::MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+        if (FAILED(started)) {
+            err = "MFStartup failed";
+            return false;
+        }
+        mf_started_ = true;
+        MFT_REGISTER_TYPE_INFO in_info{MFMediaType_Video, MFVideoFormat_NV12};
+        MFT_REGISTER_TYPE_INFO out_info{MFMediaType_Video, MFVideoFormat_H264};
+        IMFActivate** activates = nullptr;
+        UINT32 count = 0;
+        HRESULT hr = ::MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,
+                                  MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                                  &in_info, &out_info, &activates, &count);
+        if (FAILED(hr) || count == 0 || !activates) {
+            err = "no H.264 encoder";
+            return false;
+        }
+        hr = activates[0]->ActivateObject(IID_PPV_ARGS(&encoder_));
+        for (UINT32 i = 0; i < count; ++i)
+            activates[i]->Release();
+        ::CoTaskMemFree(activates);
+        if (FAILED(hr) || !encoder_) {
+            err = "H.264 encoder activate failed";
+            return false;
+        }
+        IMFAttributes* attributes = nullptr;
+        if (SUCCEEDED(encoder_->GetAttributes(&attributes)) && attributes) {
+            attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
+            attributes->Release();
+        }
+        if (!set_type(width, height, fps, err))
+            return false;
+        ICodecAPI* codec = nullptr;
+        if (SUCCEEDED(encoder_->QueryInterface(IID_PPV_ARGS(&codec))) && codec) {
+            VARIANT value;
+            ::VariantInit(&value);
+            value.vt = VT_BOOL;
+            value.boolVal = VARIANT_TRUE;
+            codec->SetValue(&CODECAPI_AVLowLatencyMode, &value);
+            value.vt = VT_UI4;
+            value.ulVal = 0;
+            codec->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &value);
+            value.ulVal = static_cast<ULONG>(eAVEncCommonRateControlMode_CBR);
+            codec->SetValue(&CODECAPI_AVEncCommonRateControlMode, &value);
+            value.ulVal = 1500000;
+            codec->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &value);
+            codec->Release();
+        }
+        hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        return SUCCEEDED(hr);
+    }
+
+    bool encode(const std::vector<std::uint8_t>& nv12, bool key,
+                std::vector<std::uint8_t>& nal, std::string& err)
+    {
+        nal.clear();
+        if (!encoder_) {
+            err = "encoder is closed";
+            return false;
+        }
+        if (key) {
+            ICodecAPI* codec = nullptr;
+            if (SUCCEEDED(encoder_->QueryInterface(IID_PPV_ARGS(&codec))) && codec) {
+                VARIANT value;
+                ::VariantInit(&value);
+                value.vt = VT_UI4;
+                value.ulVal = 1;
+                codec->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &value);
+                codec->Release();
+            }
+        }
+        IMFSample* sample = nullptr;
+        IMFMediaBuffer* buffer = nullptr;
+        const DWORD bytes = static_cast<DWORD>(nv12.size());
+        HRESULT hr = ::MFCreateMemoryBuffer(bytes, &buffer);
+        if (FAILED(hr)) {
+            err = "MFCreateMemoryBuffer failed";
+            return false;
+        }
+        BYTE* dest = nullptr;
+        hr = buffer->Lock(&dest, nullptr, nullptr);
+        if (SUCCEEDED(hr)) {
+            memcpy(dest, nv12.data(), nv12.size());
+            buffer->Unlock();
+            buffer->SetCurrentLength(bytes);
+        }
+        hr = ::MFCreateSample(&sample);
+        if (SUCCEEDED(hr))
+            hr = sample->AddBuffer(buffer);
+        buffer->Release();
+        if (FAILED(hr)) {
+            if (sample)
+                sample->Release();
+            err = "encoder input sample failed";
+            return false;
+        }
+        const LONGLONG duration = 10'000'000LL / k_fps;
+        sample->SetSampleTime(stamp_);
+        sample->SetSampleDuration(duration);
+        stamp_ += duration;
+        hr = encoder_->ProcessInput(0, sample, 0);
+        sample->Release();
+        if (FAILED(hr)) {
+            err = "ProcessInput failed";
+            return false;
+        }
+        MFT_OUTPUT_STREAM_INFO info{};
+        encoder_->GetOutputStreamInfo(0, &info);
+        for (;;) {
+            IMFSample* out_sample = nullptr;
+            IMFMediaBuffer* out_buffer = nullptr;
+            const DWORD cap = info.cbSize ? info.cbSize : bytes;
+            if (!(info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)) {
+                if (FAILED(::MFCreateMemoryBuffer(cap, &out_buffer)) || !out_buffer) {
+                    err = "MFCreateMemoryBuffer failed";
+                    return false;
+                }
+                if (FAILED(::MFCreateSample(&out_sample)) || !out_sample) {
+                    out_buffer->Release();
+                    err = "MFCreateSample failed";
+                    return false;
+                }
+                out_sample->AddBuffer(out_buffer);
+            }
+            MFT_OUTPUT_DATA_BUFFER out{};
+            out.dwStreamID = 0;
+            out.pSample = out_sample;
+            DWORD status = 0;
+            hr = encoder_->ProcessOutput(0, 1, &out, &status);
+            (void)status;
+            if (out.pEvents)
+                out.pEvents->Release();
+            const auto release_out = [&] {
+                if (out.pSample && out.pSample != out_sample)
+                    out.pSample->Release();
+                if (out_sample)
+                    out_sample->Release();
+                if (out_buffer)
+                    out_buffer->Release();
+            };
+            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+                release_out();
+                return true;
+            }
+            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                release_out();
+                err = "encoder stream changed";
+                return false;
+            }
+            if (FAILED(hr) || !out.pSample) {
+                release_out();
+                err = "ProcessOutput failed";
+                return false;
+            }
+            IMFMediaBuffer* locked = nullptr;
+            if (SUCCEEDED(out.pSample->ConvertToContiguousBuffer(&locked)) && locked) {
+                BYTE* raw = nullptr;
+                DWORD length = 0;
+                if (SUCCEEDED(locked->Lock(&raw, nullptr, &length))) {
+                    if (raw && length) {
+                        auto prefixed = to_length_prefixed(raw, length);
+                        nal.insert(nal.end(), prefixed.begin(), prefixed.end());
+                    }
+                    locked->Unlock();
+                }
+                locked->Release();
+            }
+            release_out();
+            if ((out.dwStatus & MFT_OUTPUT_DATA_BUFFER_INCOMPLETE) == 0)
+                break;
+        }
+        return true;
+    }
+
+    void close()
+    {
+        if (encoder_) {
+            encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            encoder_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+            encoder_->Release();
+            encoder_ = nullptr;
+        }
+        if (mf_started_) {
+            ::MFShutdown();
+            mf_started_ = false;
+        }
+    }
+
+private:
+    bool set_type(int width, int height, int fps, std::string& err)
+    {
+        IMFMediaType* out_type = nullptr;
+        HRESULT hr = ::MFCreateMediaType(&out_type);
+        if (FAILED(hr)) {
+            err = "output media type failed";
+            return false;
+        }
+        out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        out_type->SetUINT32(MF_MT_AVG_BITRATE, 1500000);
+        out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        ::MFSetAttributeSize(out_type, MF_MT_FRAME_SIZE, width, height);
+        ::MFSetAttributeRatio(out_type, MF_MT_FRAME_RATE, fps, 1);
+        ::MFSetAttributeRatio(out_type, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        hr = encoder_->SetOutputType(0, out_type, 0);
+        out_type->Release();
+        if (FAILED(hr)) {
+            err = "SetOutputType failed";
+            return false;
+        }
+        IMFMediaType* in_type = nullptr;
+        hr = ::MFCreateMediaType(&in_type);
+        if (FAILED(hr) || !in_type) {
+            err = "input media type failed";
+            return false;
+        }
+        in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        ::MFSetAttributeSize(in_type, MF_MT_FRAME_SIZE, width, height);
+        ::MFSetAttributeRatio(in_type, MF_MT_FRAME_RATE, fps, 1);
+        ::MFSetAttributeRatio(in_type, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        hr = encoder_->SetInputType(0, in_type, 0);
+        in_type->Release();
+        if (FAILED(hr)) {
+            err = "SetInputType failed";
+            return false;
+        }
+        return true;
+    }
+
+    IMFTransform* encoder_ = nullptr;
+    bool mf_started_ = false;
+    int width_ = 0;
+    int height_ = 0;
+    LONGLONG stamp_ = 0;
+};
+
+class RtpPaddingStrip : public rtc::MediaHandler {
+public:
+    void incoming(rtc::message_vector& messages, const rtc::message_callback&) override
+    {
+        for (auto& message : messages) {
+            if (!message || message->type == rtc::Message::Control || message->size() < 13)
+                continue;
+            auto* bytes = reinterpret_cast<unsigned char*>(message->data());
+            if ((bytes[0] & 0x20) == 0)
+                continue;
+            std::size_t header = 12u + static_cast<std::size_t>(bytes[0] & 0x0f) * 4u;
+            if ((bytes[0] & 0x10) != 0) {
+                if (message->size() < header + 4)
+                    continue;
+                const std::size_t ext = (static_cast<std::size_t>(bytes[header + 2]) << 8
+                    | bytes[header + 3]) * 4u;
+                header += 4u + ext;
+            }
+            const std::size_t pad = bytes[message->size() - 1];
+            if (header >= message->size() || pad == 0 || pad >= message->size() - header)
+                continue;
+            bytes[0] = static_cast<unsigned char>(bytes[0] & ~0x20);
+            message->resize(message->size() - pad);
+        }
+    }
+};
+
+struct LatestFrame {
+    std::mutex mu;
+    pm::video::VideoFrame frame;
+    bool fresh = false;
+    std::uint64_t generation = 0;
+    std::chrono::steady_clock::time_point captured{};
+};
+
+bool answer_has_video(const std::string& sdp)
+{
+    const std::string lower = lower_copy(sdp);
+    const auto pos = lower.find("m=video");
+    if (pos == std::string::npos)
+        return false;
+    const auto next = lower.find("\nm=", pos + 1);
+    const auto section = lower.substr(pos, next == std::string::npos ? std::string::npos : next - pos);
+    if (section.rfind("m=video 0", 0) == 0 || section.find("\nm=video 0") != std::string::npos)
+        return false;
+    if (section.find("m=video 0 ") != std::string::npos)
+        return false;
+    if (section.find("a=inactive") != std::string::npos)
+        return false;
+    return section.find("h264") != std::string::npos;
+}
+
+LRESULT CALLBACK marker_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC dc = ::BeginPaint(hwnd, &ps);
+        RECT rect{};
+        ::GetClientRect(hwnd, &rect);
+        ::FillRect(dc, &rect, static_cast<HBRUSH>(::GetStockObject(WHITE_BRUSH)));
+        ::SetBkMode(dc, TRANSPARENT);
+        ::SetTextColor(dc, RGB(0, 0, 0));
+        HFONT font = ::CreateFontW(72, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                    CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        HGDIOBJ old = ::SelectObject(dc, font);
+        ::DrawTextA(dc, marker_code.c_str(), -1, &rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        ::SelectObject(dc, old);
+        ::DeleteObject(font);
+        ::EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_CLOSE) {
+        ::DestroyWindow(hwnd);
+        return 0;
+    }
+    if (msg == WM_DESTROY) {
+        ::PostQuitMessage(0);
+        return 0;
+    }
+    return ::DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+class MarkerWindow {
+public:
+    ~MarkerWindow() { stop(); }
+
+    bool start(std::string& err)
+    {
+        ready_ = false;
+        thread_ = std::thread([this] { loop(); });
+        for (int i = 0; i < 50 && !ready_; ++i)
+            ::Sleep(20);
+        if (!hwnd_) {
+            if (thread_.joinable())
+                thread_.join();
+            err = "marker window did not open";
+            return false;
+        }
+        return true;
+    }
+
+    void stop()
+    {
+        if (hwnd_)
+            ::PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+        if (thread_.joinable())
+            thread_.join();
+        hwnd_ = nullptr;
+    }
+
+private:
+    void loop()
+    {
+        WNDCLASSW cls{};
+        cls.lpfnWndProc = marker_proc;
+        cls.hInstance = ::GetModuleHandleW(nullptr);
+        cls.lpszClassName = L"TanitLiveMarker";
+        cls.hbrBackground = static_cast<HBRUSH>(::GetStockObject(WHITE_BRUSH));
+        ::RegisterClassW(&cls);
+        hwnd_ = ::CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, cls.lpszClassName, L"TANIT-LIVE",
+                                   WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                                   60, 60, 980, 560, nullptr, nullptr, cls.hInstance, nullptr);
+        if (!hwnd_) {
+            ready_ = true;
+            return;
+        }
+        ::ShowWindow(hwnd_, SW_SHOW);
+        ::UpdateWindow(hwnd_);
+        ready_ = true;
+        MSG msg;
+        while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            ::TranslateMessage(&msg);
+            ::DispatchMessageW(&msg);
+        }
+        hwnd_ = nullptr;
+    }
+
+    std::thread thread_;
+    std::atomic<bool> ready_{false};
+    HWND hwnd_ = nullptr;
+};
+
+std::string live_url(const std::string& base)
+{
+    std::string root = base.empty() ? "https://api.openai.com/v1" : base;
+    while (!root.empty() && root.back() == '/')
+        root.pop_back();
+    if (root.size() >= 5 && root.substr(root.size() - 5) == "/live")
+        return root + "/sessions";
+    return root + "/live/sessions";
+}
+
+void note_event(const nlohmann::json& event, std::string& assistant, std::atomic<bool>& saw_marker,
+                std::atomic<bool>& remote_closed)
+{
+    if (!event.is_object())
+        return;
+    const std::string type = event.value("type", std::string{});
+    if (type == "session.closed") {
+        remote_closed.store(true);
+        std::cout << "\n[live] session.closed\n" << std::flush;
+        return;
+    }
+    if (type == "session.output_transcript.delta" && event.contains("delta") && event["delta"].is_string()) {
+        const std::string bit = event["delta"].get<std::string>();
+        assistant += bit;
+        std::cout << bit << std::flush;
+        if (!marker_code.empty() && assistant.find(marker_code) != std::string::npos)
+            saw_marker.store(true);
+        return;
+    }
+    if (type == "error" || type.find(".error") != std::string::npos) {
+        const std::string dumped = event.dump();
+        std::cout << "[live] " << dumped.substr(0, 500) << "\n" << std::flush;
+    } else if (!type.empty() && type != "session.updated" && type != "session.usage.updated"
+               && type != "session.input_transcript.delta") {
+        std::cout << "[live] " << type << "\n" << std::flush;
+    }
+}
+
+} // namespace
+
+int request_video(const std::string& state, const std::string& input, std::string& err)
+{
+    const std::string which = lower_copy(state);
+    if (which != "on" && which != "off") {
+        err = "video state must be on or off";
+        return 1;
+    }
+    nlohmann::json cmd{{"cmd", "video"}, {"video", which}};
+    if (!input.empty())
+        cmd["input"] = input;
+    write_json(command_path(), cmd);
+    std::cout << "llm agent --live-video: " << which << "\n";
+    return 0;
+}
+
+int request_stop(std::string& err)
+{
+    (void)err;
+    write_json(command_path(), {{"cmd", "stop"}});
+    std::cout << "llm agent --live-stop: signal sent\n";
+    return 0;
+}
+
+int print_status(bool as_json, std::string& err)
+{
+    (void)err;
+    const auto body = read_json(status_path());
+    if (!body.is_object()) {
+        std::cout << "llm agent --live-status: no GPT-Live session\n";
+        return 0;
+    }
+    const unsigned long pid = body.value("pid", 0u);
+    const bool active = body.value("active", false) && pid_alive(pid);
+    if (as_json) {
+        nlohmann::json out = body.is_object() ? body : nlohmann::json::object();
+        out["active"] = active;
+        std::cout << out.dump(2) << "\n";
+        return 0;
+    }
+    if (!active) {
+        std::cout << "llm agent --live-status: no GPT-Live session\n";
+        return 0;
+    }
+    std::cout << "live: yes\n"
+              << "session: " << body.value("session", std::string{}) << "\n"
+              << "model: " << body.value("model", std::string{}) << "\n"
+              << "video: " << body.value("video", std::string{"off"}) << "\n"
+              << "device: " << body.value("device", std::string{}) << "\n"
+              << "audio: " << body.value("audio", std::string{}) << "\n"
+              << "offer_video: " << (body.value("offer_video", false) ? "yes" : "no") << "\n"
+              << "answer_video: " << (body.value("answer_video", false) ? "yes" : "no") << "\n";
+    return 0;
+}
+
+int run(const Request& request, std::string& err)
+{
+    if (request.api_key.empty()) {
+        err = "no OpenAI API key. Pass --preset OpenAI or --api-key";
+        return 1;
+    }
+    const HRESULT com = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool com_owned = com == S_OK || com == S_FALSE;
+
+    MarkerWindow marker;
+    std::string video_input = request.video_input;
+    bool video_on = request.video_on;
+    if (request.marker) {
+        marker_code = fresh_marker_code();
+        if (!marker.start(err)) {
+            if (com_owned)
+                ::CoUninitialize();
+            return 1;
+        }
+        if (video_input.empty())
+            video_input = "screen:0:wintitle=TANIT-LIVE*";
+        video_on = true;
+        std::cout << "llm agent --live: marker window is up\n";
+    }
+
+    std::string audio_kind = lower_copy(request.audio_source);
+    if (audio_kind != "desktop" && audio_kind != "mix")
+        audio_kind = "mic";
+    const auto mics = pm::audio::enumerate_capture_devices();
+    const auto loops = pm::audio::enumerate_loopback_devices();
+    const std::string mic_name = pick_device(mics, request.mic_device);
+    const std::string loop_name = pick_device(loops, request.desktop_device);
+    if ((audio_kind == "mic" || audio_kind == "mix") && mic_name.empty()) {
+        err = "no microphone";
+        if (com_owned)
+            ::CoUninitialize();
+        return 1;
+    }
+    if ((audio_kind == "desktop" || audio_kind == "mix") && loop_name.empty()) {
+        err = "no desktop loopback device";
+        if (com_owned)
+            ::CoUninitialize();
+        return 1;
+    }
+
+    nlohmann::json sources = nlohmann::json::array();
+    if (audio_kind == "mic" || audio_kind == "mix")
+        sources.push_back({{"spec", "mic:" + mic_name}, {"gain", request.mic_gain}});
+    if (audio_kind == "desktop" || audio_kind == "mix")
+        sources.push_back({{"spec", "loopback:" + loop_name}, {"gain", request.desktop_gain}});
+    pm::audio::SourceHost audio;
+    const auto started = audio.start({
+        {"sampleRate", 48000},
+        {"bits", 16},
+        {"sources", sources},
+    });
+    if (started.status >= 400) {
+        err = started.body.value("error", std::string{"audio source failed"});
+        if (com_owned)
+            ::CoUninitialize();
+        return 1;
+    }
+    const std::string audio_label = started.body.value("current", audio_kind);
+
+    std::atomic<bool> stop{false};
+    LatestFrame latest;
+    std::atomic<std::uint64_t> video_gen{0};
+    auto retire_video = [&] {
+        video_gen.fetch_add(1, std::memory_order_acq_rel);
+        std::lock_guard<std::mutex> lock(latest.mu);
+        latest.fresh = false;
+        latest.frame = {};
+        latest.generation = 0;
+    };
+    std::string source_desc = video_input.empty() ? "(negotiated, off)" : video_input;
+    std::unique_ptr<pm::video::IFrameSource> frames;
+    auto attach_source = [&](const std::string& spec, std::string& why) -> bool {
+        retire_video();
+        if (frames)
+            frames->stop();
+        frames.reset();
+        if (spec.empty()) {
+            source_desc = "(off)";
+            return true;
+        }
+        const std::uint64_t gen = video_gen.load(std::memory_order_acquire);
+        try {
+            frames = pm::video::make_frame_source(spec);
+            frames->start(k_max_w, k_max_h, k_fps, [&, gen](const pm::video::VideoFrame& frame) {
+                if (video_gen.load(std::memory_order_acquire) != gen)
+                    return;
+                std::lock_guard<std::mutex> lock(latest.mu);
+                if (video_gen.load(std::memory_order_relaxed) != gen)
+                    return;
+                latest.frame = frame;
+                latest.fresh = true;
+                latest.generation = gen;
+                latest.captured = std::chrono::steady_clock::now();
+            });
+            source_desc = frames->description();
+            return true;
+        } catch (const std::exception& ex) {
+            why = ex.what();
+            frames.reset();
+            source_desc = "(off)";
+            return false;
+        }
+    };
+    if (video_on && !video_input.empty()) {
+        if (!attach_source(video_input, err)) {
+            audio.stop();
+            if (com_owned)
+                ::CoUninitialize();
+            return 1;
+        }
+    }
+
+    rtc::InitLogger(rtc::LogLevel::Warning);
+    rtc::Configuration config;
+    config.iceServers.emplace_back("stun:stun.l.google.com:19302");
+    config.disableAutoNegotiation = true;
+    auto peer = std::make_shared<rtc::PeerConnection>(config);
+
+    const auto video_mid = "video";
+    rtc::Description::Video video(video_mid, rtc::Description::Direction::SendOnly);
+    video.addH264Codec(102);
+    video.addSSRC(1, "video", "tanit-live", "video");
+    auto video_track = peer->addTrack(video);
+    auto video_rtp = std::make_shared<rtc::RtpPacketizationConfig>(
+        1, "video", 102, rtc::H264RtpPacketizer::defaultClockRate);
+    auto video_packetizer = std::make_shared<rtc::H264RtpPacketizer>(
+        rtc::NalUnit::Separator::Length, video_rtp);
+    video_packetizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(video_rtp));
+    video_packetizer->addToChain(std::make_shared<rtc::RtcpNackResponder>());
+    video_track->setMediaHandler(video_packetizer);
+
+    rtc::Description::Audio audio_desc("audio", rtc::Description::Direction::SendRecv);
+    audio_desc.addOpusCodec(111);
+    audio_desc.addSSRC(2, "audio", "tanit-live", "audio");
+    auto audio_track = peer->addTrack(audio_desc);
+    auto audio_rtp = std::make_shared<rtc::RtpPacketizationConfig>(
+        2, "audio", 111, rtc::OpusRtpPacketizer::DefaultClockRate);
+    auto audio_packetizer = std::make_shared<rtc::OpusRtpPacketizer>(audio_rtp);
+    audio_packetizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(audio_rtp));
+    audio_packetizer->addToChain(std::make_shared<rtc::RtcpNackResponder>());
+    audio_packetizer->addToChain(std::make_shared<rtc::OpusRtpDepacketizer>());
+    audio_packetizer->addToChain(std::make_shared<RtpPaddingStrip>());
+    audio_track->setMediaHandler(audio_packetizer);
+
+    auto speaker = std::make_shared<pm::audio::SinkHost>();
+    const auto speaker_started = speaker->start(nlohmann::json::object());
+    std::string speaker_name;
+    auto opus_in = std::make_shared<pm::audio::opus_stream::Decoder>();
+    auto played = std::make_shared<std::atomic<int>>(0);
+    if (speaker_started.status >= 400 || !opus_in->open(48000, 2)) {
+        const std::string why = speaker_started.body.value("error", std::string{"opus playback failed"});
+        std::cout << "[live] speaker: " << why << "\n" << std::flush;
+    } else {
+        speaker_name = speaker_started.body.value("device", std::string{"default"});
+        auto warned = std::make_shared<std::atomic<bool>>(false);
+        audio_track->onFrame([speaker, opus_in, played, warned](rtc::binary data, rtc::FrameInfo) {
+            const auto* bytes = reinterpret_cast<const std::uint8_t*>(data.data());
+            auto pcm = opus_in->decode_flex(bytes, data.size());
+            if (pcm.size() < 2) {
+                if (!warned->exchange(true))
+                    std::cout << "\n[live] speaker packet not decoded (" << data.size() << " bytes)\n" << std::flush;
+                return;
+            }
+            const int frames = static_cast<int>(pcm.size() / 2);
+            speaker->push(pcm.data(), frames, 48000, 2);
+            played->fetch_add(frames, std::memory_order_relaxed);
+        });
+    }
+
+    auto events = peer->createDataChannel("oai-events");
+    std::string assistant;
+    std::atomic<bool> saw_marker{false};
+    std::atomic<bool> session_started{false};
+    std::atomic<bool> remote_closed{false};
+    std::string session_id;
+    events->onMessage(nullptr, [&](std::string message) {
+        nlohmann::json event;
+        try {
+            event = nlohmann::json::parse(message);
+        } catch (...) {
+            return;
+        }
+        if (event.is_object() && event.value("type", std::string{}) == "session.started") {
+            session_started.store(true);
+            std::cout << "\n[live] session.started\n" << std::flush;
+        }
+        note_event(event, assistant, saw_marker, remote_closed);
+    });
+
+    std::mutex gather_mu;
+    std::condition_variable gather_cv;
+    bool gathered = false;
+    peer->onGatheringStateChange([&](rtc::PeerConnection::GatheringState state) {
+        if (state == rtc::PeerConnection::GatheringState::Complete) {
+            std::lock_guard<std::mutex> lock(gather_mu);
+            gathered = true;
+            gather_cv.notify_all();
+        }
+    });
+    peer->setLocalDescription(rtc::Description::Type::Offer);
+    {
+        std::unique_lock<std::mutex> lock(gather_mu);
+        gather_cv.wait_for(lock, std::chrono::seconds(8), [&] { return gathered; });
+    }
+    auto local = peer->localDescription();
+    if (!local) {
+        err = "WebRTC offer was not produced";
+        audio.stop();
+        if (frames)
+            frames->stop();
+        if (com_owned)
+            ::CoUninitialize();
+        return 1;
+    }
+    const std::string offer = std::string(*local);
+    const bool offer_video = contains_ci(offer, "m=video") && contains_ci(offer, "H264");
+    if (!offer_video) {
+        err = "offer has no H.264 video m-line";
+        audio.stop();
+        if (frames)
+            frames->stop();
+        if (com_owned)
+            ::CoUninitialize();
+        return 1;
+    }
+
+    const std::string model = request.model.empty() ? "gpt-live-1.2" : request.model;
+    const std::string look = request.marker
+        ? std::string(k_marker_ask)
+        : request.prompt;
+    nlohmann::json session{
+        {"model", model},
+        {"instructions", request.instructions.empty()
+            ? "Be concise. Describe a live video only while it is being shared."
+            : request.instructions},
+        {"delegation", {{"type", "client"}}},
+    };
+    if (!look.empty()) {
+        session["input"] = nlohmann::json::array({
+            {{"type", "message"}, {"role", "developer"}, {"content", nlohmann::json::array({
+                {{"type", "input_text"}, {"text", look}}
+            })}}
+        });
+    }
+    if (!request.voice.empty())
+        session["audio"] = {{"output", {{"voice", request.voice}}}};
+    const nlohmann::json payload{{"session", session}, {"transport", {{"type", "webrtc"}, {"sdp", offer}}}};
+    long http = 0;
+    std::string response;
+    if (!post_session(live_url(request.base_url), request.api_key, payload.dump(), http, response, err)) {
+        audio.stop();
+        if (frames)
+            frames->stop();
+        if (com_owned)
+            ::CoUninitialize();
+        return 1;
+    }
+    nlohmann::json created;
+    try {
+        created = nlohmann::json::parse(response);
+    } catch (...) {
+        err = "session response was not JSON (HTTP " + std::to_string(http) + ")";
+        audio.stop();
+        if (frames)
+            frames->stop();
+        if (com_owned)
+            ::CoUninitialize();
+        return 1;
+    }
+    if (http < 200 || http >= 300) {
+        err = "POST /v1/live/sessions HTTP " + std::to_string(http) + " " + response.substr(0, 400);
+        audio.stop();
+        if (frames)
+            frames->stop();
+        if (com_owned)
+            ::CoUninitialize();
+        return 1;
+    }
+    const std::string answer = created.value("transport", nlohmann::json::object()).value("sdp", std::string{});
+    session_id = created.value("session", nlohmann::json::object()).value("id", session_id);
+    const bool answer_video = answer_has_video(answer);
+    if (answer.empty()) {
+        err = "session response had no SDP answer";
+        audio.stop();
+        if (frames)
+            frames->stop();
+        if (com_owned)
+            ::CoUninitialize();
+        return 1;
+    }
+    peer->setRemoteDescription(rtc::Description(answer, rtc::Description::Type::Answer));
+    std::cout << "llm agent --live\n"
+              << "  model        : " << model << "\n"
+              << "  session      : " << (session_id.empty() ? "(waiting)" : session_id) << "\n"
+              << "  audio        : " << audio_kind << " " << audio_label << "\n"
+              << "  speaker      : " << (speaker_name.empty() ? "(off)" : speaker_name) << "\n"
+              << "  video        : " << (video_on ? "on" : "off") << "\n"
+              << "  source       : " << source_desc << "\n"
+              << "  offer_video  : " << (offer_video ? "yes" : "no") << "\n"
+              << "  answer_video : " << (answer_video ? "yes" : "no") << "\n"
+              << std::flush;
+
+    auto publish = [&](const std::string& video_state) {
+        write_json(status_path(), {
+            {"active", true},
+            {"pid", static_cast<unsigned long>(::GetCurrentProcessId())},
+            {"model", model},
+            {"session", session_id},
+            {"video", video_state},
+            {"device", source_desc},
+            {"audio", audio_kind},
+            {"offer_video", offer_video},
+            {"answer_video", answer_video},
+            {"saw_marker", saw_marker.load()},
+        });
+    };
+    publish(video_on ? "on" : "off");
+
+    pm::audio::opus_stream::Encoder opus;
+    if (!opus.open(48000, 2, pm::audio::opus_stream::k_stereo_bitrate)) {
+        err = opus.fault().empty() ? "opus encoder failed" : opus.fault();
+        audio.stop();
+        if (frames)
+            frames->stop();
+        if (com_owned)
+            ::CoUninitialize();
+        return 1;
+    }
+    const int opus_frames = opus.frame_samples();
+    std::vector<std::int16_t> pcm;
+    std::vector<std::int16_t> chunk(static_cast<size_t>(opus_frames) * 2);
+    std::uint32_t audio_ticks = 0;
+    bool announced_marker = false;
+
+    H264Encoder encoder;
+    Nv12Scratch scratch;
+    int enc_w = 0;
+    int enc_h = 0;
+    int frames_sent = 0;
+    bool prompted = false;
+    const auto clock0 = std::chrono::steady_clock::now();
+    const auto deadline = request.seconds > 0
+        ? clock0 + std::chrono::seconds(request.seconds)
+        : std::chrono::steady_clock::time_point::max();
+
+    std::error_code remove_ec;
+    std::filesystem::remove(command_path(), remove_ec);
+
+    while (!stop.load() && !remote_closed.load()) {
+        if (media::cli::cancel_requested())
+            break;
+        if (request.seconds > 0 && std::chrono::steady_clock::now() >= deadline)
+            break;
+        if (const auto cmd = read_json(command_path()); cmd.is_object() && cmd.contains("cmd")) {
+            std::filesystem::remove(command_path(), remove_ec);
+            if (cmd.value("cmd", std::string{}) == "stop")
+                break;
+            if (cmd.value("cmd", std::string{}) == "video") {
+                const std::string state = cmd.value("video", std::string{});
+                if (state == "off") {
+                    video_on = false;
+                    std::string why;
+                    attach_source("", why);
+                    encoder.close();
+                    enc_w = 0;
+                    std::cout << "\n[live] video off\n" << std::flush;
+                } else if (state == "on") {
+                    const std::string next = cmd.value("input", video_input);
+                    std::string why;
+                    encoder.close();
+                    enc_w = 0;
+                    if (!next.empty() && attach_source(next, why)) {
+                        video_input = next;
+                        video_on = true;
+                        std::cout << "\n[live] video on " << source_desc << "\n" << std::flush;
+                    } else {
+                        video_on = false;
+                        source_desc = "(off)";
+                        std::cout << "\n[live] video attach failed: "
+                                  << (why.empty() ? "no source" : why) << "\n" << std::flush;
+                    }
+                }
+                publish(video_on ? "on" : "off");
+            }
+        }
+
+        if (request.marker && events->isOpen() && session_started.load() && !prompted) {
+            prompted = true;
+            try {
+                events->send(nlohmann::json{
+                    {"type", "session.instructions.append"},
+                    {"event_id", "tanit-look"},
+                    {"delegation_id", nullptr},
+                    {"content", k_marker_ask}
+                }.dump());
+            } catch (const std::exception& ex) {
+                logger::warn(std::string("gpt-live instructions: ") + ex.what());
+            }
+        }
+
+        int got = audio.pull(chunk.data(), opus_frames, 5);
+        if (got > 0 && audio_track->isOpen()) {
+            pcm.insert(pcm.end(), chunk.begin(), chunk.begin() + static_cast<size_t>(got) * 2);
+            while (static_cast<int>(pcm.size()) >= opus_frames * 2) {
+                auto packet = opus.encode(pcm.data(), static_cast<size_t>(opus_frames) * 2);
+                pcm.erase(pcm.begin(), pcm.begin() + static_cast<size_t>(opus_frames) * 2);
+                if (packet.empty())
+                    continue;
+                audio_rtp->timestamp = audio_rtp->startTimestamp + audio_ticks;
+                audio_ticks += static_cast<std::uint32_t>(opus_frames);
+                rtc::binary bin(packet.size());
+                memcpy(bin.data(), packet.data(), packet.size());
+                try {
+                    audio_track->send(bin);
+                } catch (const std::exception& ex) {
+                    logger::warn(std::string("gpt-live audio send: ") + ex.what());
+                }
+            }
+        }
+
+        pm::video::VideoFrame copy;
+        bool fresh = false;
+        std::uint64_t sent_gen = 0;
+        std::chrono::steady_clock::time_point captured{};
+        {
+            std::lock_guard<std::mutex> lock(latest.mu);
+            if (latest.fresh && video_on && latest.generation == video_gen.load(std::memory_order_relaxed)) {
+                copy = latest.frame;
+                sent_gen = latest.generation;
+                captured = latest.captured;
+                latest.fresh = false;
+                fresh = true;
+            } else if (latest.fresh) {
+                latest.fresh = false;
+            }
+        }
+        if (fresh && sent_gen == video_gen.load(std::memory_order_acquire) && video_track->isOpen()
+            && (copy.format == pm::video::PixelFormat::BGR24 || copy.format == pm::video::PixelFormat::RGB24)
+            && copy.width > 1 && copy.height > 1) {
+            int w = 0, h = 0;
+            fit_size(copy.width, copy.height, w, h);
+            if (enc_w != w || enc_h != h) {
+                std::string enc_err;
+                if (!encoder.open(w, h, k_fps, enc_err)) {
+                    std::cout << "\n[live] encoder: " << enc_err << "\n" << std::flush;
+                    enc_w = 0;
+                } else {
+                    enc_w = w;
+                    enc_h = h;
+                }
+            }
+            if (enc_w == w && sent_gen == video_gen.load(std::memory_order_acquire)) {
+                const int stride = copy.stride > 0 ? copy.stride : 0;
+                std::vector<std::uint8_t> nal;
+                std::string enc_err;
+                const bool key = frames_sent == 0 || (frames_sent % (k_fps * 2)) == 0;
+                const bool valid = scratch.convert(
+                    copy.data.data(), copy.data.size(), stride,
+                    copy.width, copy.height, copy.format == pm::video::PixelFormat::RGB24,
+                    w, h);
+                if (!valid) {
+                    logger::warn("gpt-live video frame has an invalid layout");
+                } else if (encoder.encode(scratch.pixels, key, nal, enc_err) && !nal.empty()
+                           && sent_gen == video_gen.load(std::memory_order_acquire)) {
+                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(captured - clock0).count();
+                    const auto ticks = ms > 0 ? static_cast<std::uint64_t>(ms) * 90ull : 0ull;
+                    video_rtp->timestamp = video_rtp->startTimestamp + static_cast<std::uint32_t>(ticks);
+                    rtc::binary bin(nal.size());
+                    memcpy(bin.data(), nal.data(), nal.size());
+                    try {
+                        video_track->send(bin);
+                        ++frames_sent;
+                    } catch (const std::exception& ex) {
+                        logger::warn(std::string("gpt-live video send: ") + ex.what());
+                    }
+                } else if (!enc_err.empty()) {
+                    logger::warn("gpt-live encoder: " + enc_err);
+                    encoder.close();
+                    enc_w = 0;
+                }
+            }
+        }
+        if (saw_marker.load() && !announced_marker) {
+            announced_marker = true;
+            std::cout << "\n[live] marker matched\n" << std::flush;
+        }
+        ::Sleep(5);
+    }
+
+    if (!remote_closed.load() && events->isOpen()) {
+        try {
+            events->send(nlohmann::json({{"type", "session.close"}}).dump());
+        } catch (...) {
+        }
+    }
+    publish("closed");
+    write_json(status_path(), {
+        {"active", false},
+        {"pid", 0},
+        {"saw_marker", saw_marker.load()},
+        {"session", session_id},
+    });
+    retire_video();
+    audio.stop();
+    speaker->stop();
+    if (frames)
+        frames->stop();
+    marker.stop();
+    encoder.close();
+    peer->close();
+    if (com_owned)
+        ::CoUninitialize();
+    std::cout << "\nllm agent --live: stopped"
+              << (frames_sent ? " frames=" + std::to_string(frames_sent) : "")
+              << (played->load() ? " played=" + std::to_string(played->load()) : "")
+              << "\n" << std::flush;
+    if (request.marker && !saw_marker.load()) {
+        err = "marker was not read";
+        return 1;
+    }
+    return 0;
+}
+
+} // namespace media::llm::gpt_live
+
+#else
+
+namespace media::llm::gpt_live {
+int run(const Request&, std::string& err)
+{
+    err = "GPT-Live requires FEATURE_GPT_LIVE on Windows";
+    return 1;
+}
+int request_video(const std::string&, const std::string&, std::string& err)
+{
+    err = "GPT-Live requires FEATURE_GPT_LIVE on Windows";
+    return 1;
+}
+int request_stop(std::string& err)
+{
+    err = "GPT-Live requires FEATURE_GPT_LIVE on Windows";
+    return 1;
+}
+int print_status(bool, std::string& err)
+{
+    err = "GPT-Live requires FEATURE_GPT_LIVE on Windows";
+    return 1;
+}
+} // namespace media::llm::gpt_live
+
+#endif

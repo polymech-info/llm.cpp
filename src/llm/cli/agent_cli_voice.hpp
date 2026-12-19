@@ -18,6 +18,11 @@ int cmd_llm_agent_realtime(PmImageCliState& st,
                            const media::runtime_settings::ChatProviderSettings& chat,
                            pm::cli::CliActivityScope* cli_activity);
 #endif
+#if defined(FEATURE_GPT_LIVE) && FEATURE_GPT_LIVE
+int cmd_llm_agent_live(PmImageCliState& st,
+                       const media::llm::agent::ProviderSettings& prov,
+                       const media::runtime_settings::ChatProviderSettings& chat);
+#endif
 #endif
 
 } // namespace pm_llm_agent_cli

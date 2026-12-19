@@ -22,6 +22,9 @@
 #include "cli/cli_tty.hpp"
 #include "html/html.h"
 #include "llm/agent_feature.hpp"
+#if defined(FEATURE_GPT_LIVE) && FEATURE_GPT_LIVE
+#include "llm/gpt_live_session.hpp"
+#endif
 #include "llm/agent_internal.hpp"
 #include "core/chat_settings_schema.hpp"
 #include "llm/agent_cli_launch.hpp"
@@ -217,6 +220,22 @@ int pm_image_cmd_llm_agent(CLI::App& app, PmImageCliState& st,
     }
 #endif
 
+#if defined(FEATURE_GPT_LIVE) && FEATURE_GPT_LIVE
+    if (st.ag_live_stop || st.ag_live_status || (!st.ag_live_video.empty() && !st.ag_live)) {
+        std::string live_err;
+        int live_rc = 0;
+        if (st.ag_live_stop)
+            live_rc = media::llm::gpt_live::request_stop(live_err);
+        else if (!st.ag_live_video.empty())
+            live_rc = media::llm::gpt_live::request_video(st.ag_live_video, st.ag_live_video_input, live_err);
+        else
+            live_rc = media::llm::gpt_live::print_status(st.ag_json, live_err);
+        if (live_rc != 0 && !live_err.empty())
+            logger::error("llm agent --live: " + live_err);
+        return live_rc;
+    }
+#endif
+
     // Recovery for `--disable-tools --flag`: if a flag-shaped token is consumed
     // as the disable-tools "value", treat it as "no tool ids provided".
     // In that case disable all tools (same as --no-tools) and recover common
@@ -318,6 +337,10 @@ int pm_image_cmd_llm_agent(CLI::App& app, PmImageCliState& st,
 #endif
         return cmd_llm_agent_realtime(st, launch_resolved.chat_settings, cli_activity);
     }
+#  endif
+#  if defined(FEATURE_GPT_LIVE) && FEATURE_GPT_LIVE
+    if (st.ag_live && !st.ag_dry)
+        return cmd_llm_agent_live(st, launch_resolved.provider, launch_resolved.chat_settings);
 #  endif
     // Mic mode: --prompt is used as optional system context, not the user prompt.
     if (st.ag_mic) {

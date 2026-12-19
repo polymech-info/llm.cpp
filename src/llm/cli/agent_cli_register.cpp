@@ -536,6 +536,44 @@ void pm_image_register_llm(CLI::App& app, PmImageCliState& s) {
         "Print whether a live `--realtime` voice session is running (add --json for "
         "machine-readable output), then exit.")
         ->group("API Mode");
+#if defined(FEATURE_GPT_LIVE) && FEATURE_GPT_LIVE
+    s.llm_agent_cmd->add_flag(
+        "--live", s.ag_live,
+        "Start a GPT-Live session (gpt-live-1.2) over WebRTC. Microphone audio uses "
+        "--input-source. Video is negotiated immediately and stays off until "
+        "--video-input / --live-marker attaches a camera, screen, or window. "
+        "A running session accepts --live-video on|off without a new call.")
+        ->group("API Mode");
+    s.llm_agent_cmd->add_option(
+        "--video-input", s.ag_live_video_input,
+        "Picture source for --live: a camera name, or a screen spec such as "
+        "screen:0, screen:0:hwnd=1517682, screen:0:wintitle=Notepad*. "
+        "Same specs as `video image` and the app picker.")
+        ->group("API Mode");
+    s.llm_agent_cmd->add_flag(
+        "--live-marker", s.ag_live_marker,
+        "Open a topmost TANIT-LIVE window and capture it, so a smoke test can "
+        "confirm the model reads the text TANIT-LIVE-1842.")
+        ->group("API Mode");
+    s.llm_agent_cmd->add_option(
+        "--live-video", s.ag_live_video,
+        "On a running --live session: on or off. on uses --video-input when set.")
+        ->check(CLI::IsMember({"on", "off"}, CLI::ignore_case))
+        ->group("API Mode");
+    s.llm_agent_cmd->add_flag(
+        "--live-stop", s.ag_live_stop,
+        "Ask the running GPT-Live session to close, then exit.")
+        ->group("API Mode");
+    s.llm_agent_cmd->add_flag(
+        "--live-status", s.ag_live_status,
+        "Print the running GPT-Live session (add --json), then exit.")
+        ->group("API Mode");
+    s.llm_agent_cmd->add_option(
+        "--live-seconds", s.ag_live_seconds,
+        "Stop --live after this many seconds. 0 waits for Ctrl+C or --live-stop.")
+        ->default_val(0)
+        ->group("API Mode");
+#endif
     s.llm_agent_cmd->add_flag(
         "--serve", s.ag_serve,
         "Run an OpenAI-compatible HTTP daemon (GET /health, GET /v1/models, "
