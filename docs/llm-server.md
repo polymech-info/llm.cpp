@@ -278,6 +278,15 @@ Today: `tools[]` is ignored (compat). When this surface is productized, **reject
 | POST | `/v1/realtime/speaker` | Body `{ enabled }`. Mute or resume desktop realtime playback |
 | POST | `/v1/realtime/cancel-agent` | Cancel the delegated `run_pm_agent` without stopping voice |
 | GET | `/v1/realtime/events` | SSE `{ method, args }`. `realtimeLevel` is the latest mic level, delivered on its own so a caught-up client still sees movement. Keepalive every 15s |
+| GET | `/v1/live/sources` | GPT-Live picker. Cameras, monitors, windows |
+| POST | `/v1/live/preview` | Body `{ id }`. One still. `chrome:tab` is captured by the Chrome host |
+| POST | `/v1/live/start` | Body `{ preset, chat_session_id, video_input, video_on, standby }` |
+| POST | `/v1/live/stop` | Stop the GPT-Live session |
+| POST | `/v1/live/mute` | Body `{ muted }` |
+| POST | `/v1/live/video` | Body `{ video, input? }` |
+| POST | `/v1/live/frame` | Body `{ image }` JPEG for `chrome:tab` |
+| GET | `/v1/live/status` | GPT-Live status |
+| GET | `/v1/live/events` | SSE `{ method, args }` for `liveReady`, `liveState`, `liveError`, `liveDone` |
 | POST | `/v1/llm/path-tools/call` | Body `{ name, arguments }`. Direct path-tool execute. Requires `tools` for paired devices; `files` is not sufficient. 400 without `name` |
 | GET | `/v1/vfs/mounts` | Folder bookmarks with `share`. Each row is `vfs://desktop/<name>` |
 | GET | `/v1/vfs/resolve` | Query `path` (absolute). `{ ok, item:{ path, shared, uri?, mount?, rel? } }` |
@@ -459,6 +468,10 @@ Realtime SSE events use `{ method, args }`, the same names the chat panel
 already calls (`realtimeTextDelta`, `consentRequest`, `dismissConsent`, …).
 `GET /v1/realtime/events` follows the epoch from the latest `start`. A newer
 start closes the previous stream.
+
+GPT-Live is `/v1/live/*`. It runs the same C++ session as `llm agent --live`.
+`/v1/video/*` stays the remote viewer. Chrome shares the current tab as
+`chrome:tab` and posts frames to `POST /v1/live/frame`.
 
 Host providers invoke over HTTP; editor reload still uses revision poll
 (`updated_by=cli`) until `tanit.mutation` lands.

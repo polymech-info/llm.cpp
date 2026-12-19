@@ -1252,12 +1252,17 @@ int pm_image_cmd_llm_agent(CLI::App& app, PmImageCliState& st,
                 fs::create_directories(dst_p.parent_path(), dst_mk_ec);
             std::ofstream dst_f(dst_p, std::ios::out | std::ios::trunc);
             if (!dst_f) {
-                logger::warn(std::string("llm agent: --dst: could not write to ") + resolved_dst_path);
-            } else {
-                dst_f << dst_content;
-                logger::debug(std::string("llm agent: --dst written -> ") + resolved_dst_path);
-                media::commands::emit_run_artifact(resolved_dst_path, "llm");
+                logger::error(std::string("llm agent: --dst: could not write to ") + resolved_dst_path);
+                return 1;
             }
+            dst_f << dst_content;
+            dst_f.flush();
+            if (!dst_f) {
+                logger::error(std::string("llm agent: --dst: write failed for ") + resolved_dst_path);
+                return 1;
+            }
+            logger::debug(std::string("llm agent: --dst written -> ") + resolved_dst_path);
+            media::commands::emit_run_artifact(resolved_dst_path, "llm");
         }
 
         log_llm_usage_aggregate_debug(result.llm_usage_aggregate, turn_wall_ms);

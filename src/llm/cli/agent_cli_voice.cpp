@@ -987,6 +987,14 @@ int cmd_llm_agent_live(PmImageCliState& st,
                   + " brain=" + (req.brain.model.empty() ? "(preset)" : req.brain.model)
                   + " base=" + (req.base_url.empty() ? "(openai)" : req.base_url));
     std::string err;
+    if (req.api_key.empty()) {
+        logger::error("llm agent --live: no OpenAI API key. Pass --preset OpenAI or --api-key");
+        return 1;
+    }
+    if (media::llm::gpt_live::begin_call(req.call_id, err) != 0) {
+        logger::error("llm agent --live: " + err);
+        return 1;
+    }
     const int rc = media::llm::gpt_live::run(req, err);
     if (rc != 0 && !err.empty())
         logger::error("llm agent --live: " + err);

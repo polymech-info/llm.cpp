@@ -29,7 +29,12 @@ struct Request {
     int         idle_timeout_s = 0;
     std::string instructions;
     std::string prompt;
-    /// Camera name, or screen:N[:hwnd= / :wintitle=]. Empty keeps video negotiated and closed.
+    /// Chat session for delegated turns. Empty creates a Live-only session.
+    std::string chat_session_id;
+    /// Owner id for this call. Empty lets run() mint one.
+    std::string call_id;
+    /// Camera name, screen:N[:hwnd= / :wintitle=], or chrome:tab.
+    /// Empty keeps video negotiated and closed.
     std::string video_input;
     /// Send frames as soon as the session starts.
     bool        video_on = false;
@@ -51,10 +56,20 @@ std::filesystem::path runtime_dir();
 std::filesystem::path status_path();
 std::filesystem::path command_path();
 
+/// Publish connecting status and a call id before the worker thread starts.
+int begin_call(std::string& call_id, std::string& err);
+void abandon_call(const std::string& call_id);
 int run(const Request& request, std::string& err);
 int request_video(const std::string& state, const std::string& input, std::string& err);
 int request_mute(const std::string& state, std::string& err);
 int request_stop(std::string& err);
 int print_status(bool json, std::string& err);
+/// JPEG bytes for the chrome:tab mailbox. Serve POST /v1/live/frame uses this.
+int push_tab_frame(const std::uint8_t* jpeg, std::size_t size, std::string& err);
+int push_tab_frame(const std::uint8_t* jpeg, std::size_t size, std::string& err,
+                   const std::string& call_id, std::uint64_t generation, std::uint64_t seq);
+/// Current tab-share generation. 0 when sharing is off.
+std::uint64_t tab_share_generation();
+std::string active_call_id();
 
 } // namespace media::llm::gpt_live
