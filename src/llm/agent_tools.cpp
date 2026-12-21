@@ -310,15 +310,15 @@ static constexpr AgentToolInfo k_registry[] = {
       AgentToolGroup::Computer },
 
     { AgentTool::AppType,           "app_type",
-      "Type text into the focused (or activated) desktop window.",
+      "Type text into a targeted desktop window, or the session window from app_open.",
       AgentToolGroup::Computer },
 
     { AgentTool::AppHotkey,         "app_hotkey",
-      "Send a hotkey combination (e.g. ctrl+s, alt+f4) to the focused window.",
+      "Send a hotkey combination (e.g. ctrl+s) to a targeted desktop window. Prefer app_close over alt+f4.",
       AgentToolGroup::Computer },
 
     { AgentTool::AppClose,          "app_close",
-      "Close a desktop window or terminate its process (force).",
+      "Close a targeted desktop window by hwnd, pid, title, or process. Foreground-only close is refused.",
       AgentToolGroup::Computer },
 
     { AgentTool::AppBatch,          "app_batch",

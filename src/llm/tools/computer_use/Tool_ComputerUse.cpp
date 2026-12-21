@@ -10,6 +10,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdint>
 #include <cctype>
 #include <cmath>
 #include <cwctype>
@@ -125,6 +126,8 @@ struct AppSession {
     std::vector<ai::WindowDump> windows;
     HWND current_hwnd = nullptr;
     int revision = 0;
+    bool truncated = false;
+    bool clickable = false;
 };
 
 static thread_local std::unordered_map<std::string, AppSession> g_sessions;
@@ -143,6 +146,12 @@ HWND current_app_hwnd(const nlohmann::json& args) {
     if (it == g_sessions.end()) return nullptr;
     HWND hwnd = it->second.current_hwnd;
     return hwnd && ::IsWindow(hwnd) ? hwnd : nullptr;
+}
+
+void forget_app_hwnd(const nlohmann::json& args) {
+    auto it = g_sessions.find(app_session_id_from_args(args));
+    if (it != g_sessions.end())
+        it->second.current_hwnd = nullptr;
 }
 
 std::wstring u2w(const std::string& s) {
@@ -171,6 +180,58 @@ bool contains_ci(const std::wstring& haystack, const std::wstring& needle) {
     return h.find(n) != std::wstring::npos;
 }
 
+bool equals_ci(const std::wstring& a, const std::wstring& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::towlower(a[i]) != std::towlower(b[i])) return false;
+    }
+    return true;
+}
+
+std::wstring compact_control_type(std::wstring ct) {
+    std::transform(ct.begin(), ct.end(), ct.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    ct.erase(std::remove_if(ct.begin(), ct.end(), [](wchar_t c) {
+        return c == L'-' || c == L'_' || c == L' ';
+    }), ct.end());
+    return ct;
+}
+
+bool clickable_row(const ai::ElementInfo& e) {
+    if (!e.enabled || e.offscreen || e.password) return false;
+    if (e.name.find_first_not_of(L" \t\r\n") == std::wstring::npos) return false;
+    const std::wstring ct = compact_control_type(e.control_type);
+    return ct == L"button" || ct == L"splitbutton" || ct == L"hyperlink" ||
+           ct == L"tabitem" || ct == L"radiobutton" || ct == L"checkbox" ||
+           ct == L"menuitem" || ct == L"switch";
+}
+
+std::wstring element_ref(const ai::ElementInfo& e, int nth) {
+    auto hash_short = [](const std::wstring& s) {
+        std::uint32_t hash = 0x811c9dc5;
+        for (wchar_t c : s) {
+            hash ^= static_cast<std::uint32_t>(c);
+            hash *= 0x01000193;
+        }
+        wchar_t buf[7];
+        const wchar_t* hex = L"0123456789abcdef";
+        for (int i = 0; i < 6; ++i) buf[i] = hex[(hash >> (i * 4)) & 0xf];
+        buf[6] = L'\0';
+        return std::wstring(buf);
+    };
+    return (e.control_type.empty() ? L"Unknown" : e.control_type) + L':' +
+           hash_short(e.name) + L':' + hash_short(e.automation_id) + L':' + std::to_wstring(nth);
+}
+
+bool json_has_int(const nlohmann::json& j, const char* key) {
+    if (j.contains(key) && j[key].is_number_integer()) return true;
+    for (const char* section : {"target", "query", "options"}) {
+        if (j.contains(section) && j[section].is_object() && j[section].contains(key) &&
+            j[section][key].is_number_integer())
+            return true;
+    }
+    return false;
+}
+
 nlohmann::json rect_json(const ai::Rect& r) {
     return {{"x", r.x}, {"y", r.y}, {"w", r.w}, {"h", r.h},
             {"left", r.x}, {"top", r.y}, {"right", r.x + r.w}, {"bottom", r.y + r.h},
@@ -190,10 +251,14 @@ nlohmann::json element_json(const ai::ElementInfo& e) {
         {"automationId", w2u(e.automation_id)},
         {"className", w2u(e.class_name)},
         {"frameworkId", w2u(e.framework_id)},
+        {"runtimeId", w2u(e.runtime_id)},
+        {"processStart", e.process_start},
+        {"toggleState", w2u(e.toggle_state)},
         {"enabled", e.enabled},
         {"offscreen", e.offscreen},
         {"focused", e.focused},
         {"keyboardFocusable", e.keyboard_focusable},
+        {"password", e.password},
         {"nativeHwnd", e.native_hwnd},
         {"patterns", {
             {"invoke", e.has_invoke},
@@ -221,6 +286,7 @@ std::string controls_from_view(const nlohmann::json& args, const char* fallback 
     if (view == "cells" || view == "grid") return "cells,editable";
     if (view == "editable" || view == "inputs" || view == "text") return "editable";
     if (view == "buttons" || view == "actions") return "buttons,menus,editable";
+    if (view == "clickable") return "all";
     return fallback ? std::string(fallback) : std::string{};
 }
 
@@ -235,7 +301,10 @@ ai::Query query_from_args(const nlohmann::json& args) {
     q.foreground = json_bool(args, "foreground");
     q.process_contains = u2w(json_string(args, "process"));
     q.title_contains = u2w(json_string(args, "title"));
-    const bool has_explicit_target = q.foreground || !q.process_contains.empty() || !q.title_contains.empty();
+    q.pid = static_cast<DWORD>(json_uint64(args, "pid"));
+    if (const auto hwnd = json_uint64(args, "hwnd"))
+        q.hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(hwnd));
+    const bool has_explicit_target = q.foreground || q.hwnd || q.pid || !q.process_contains.empty() || !q.title_contains.empty();
     if (!has_explicit_target) {
         if (HWND current = current_app_hwnd(args))
             q.hwnd = current;
@@ -244,6 +313,7 @@ ai::Query query_from_args(const nlohmann::json& args) {
     q.probe_cells = json_bool(args, "probe_cells") ||
                     controls_mentions_cells(controls_from_view(args, "")) ||
                     likely_spreadsheet_args(args);
+    q.view = u2w(json_string(args, "view"));
     return q;
 }
 
@@ -293,10 +363,13 @@ bool control_match(const ai::ElementInfo& e, const std::string& controls_raw) {
     return false;
 }
 
-std::vector<ai::ElementInfo> find_elements(const nlohmann::json& args, std::string& err) {
+std::vector<ai::ElementInfo> find_elements(const nlohmann::json& args, std::string& err, bool* truncated = nullptr) {
     std::vector<ai::WindowDump> windows;
     const std::string session_id = json_string(args, "session_id");
-    const bool has_target = json_bool(args, "foreground") || !json_string(args, "process").empty() || !json_string(args, "title").empty();
+    const bool has_target = json_bool(args, "foreground") || !json_string(args, "process").empty() ||
+                            !json_string(args, "title").empty() || json_uint64(args, "hwnd") != 0 ||
+                            json_uint64(args, "pid") != 0;
+    bool used_cache = false;
     if (!has_target && !session_id.empty()) {
         auto it = g_sessions.find(session_id);
         if (it == g_sessions.end()) {
@@ -304,33 +377,91 @@ std::vector<ai::ElementInfo> find_elements(const nlohmann::json& args, std::stri
             return {};
         }
         windows = it->second.windows;
+        used_cache = true;
+        if (truncated) *truncated = it->second.truncated;
     } else if (!has_target && session_id.empty()) {
         auto it = g_sessions.find("default");
         if (it != g_sessions.end()) {
             windows = it->second.windows;
+            used_cache = true;
+            if (truncated) *truncated = it->second.truncated;
         } else if (!ai::dump_windows(query_from_args(args), windows, err)) {
             return {};
         }
     } else if (!ai::dump_windows(query_from_args(args), windows, err)) {
         return {};
     }
+    if (!used_cache && truncated) {
+        *truncated = std::any_of(windows.begin(), windows.end(),
+                                 [](const ai::WindowDump& w) { return w.truncated; });
+    }
     const std::wstring name = u2w(json_string(args, "name"));
     const std::wstring value = u2w(json_string(args, "value"));
     const std::wstring automation_id = u2w(json_string(args, "automation_id"));
     const std::wstring class_name = u2w(json_string(args, "class_name"));
+    const std::wstring control_type = u2w(json_string(args, "controlType"));
+    const std::wstring ref = u2w(json_string(args, "ref"));
+    const std::wstring runtime_id = u2w(json_string(args, "runtimeId", json_string(args, "runtime_id")));
+    const int nth = json_int(args, "nth", 0);
+    const std::string view = media::strutil::lower_ascii(json_string(args, "view"));
     const std::string controls = controls_from_view(args, "buttons,menus,editable");
-    std::vector<ai::ElementInfo> out;
+    struct Ranked {
+        ai::ElementInfo e;
+        int score = 0;
+    };
+    std::vector<Ranked> ranked;
     for (const auto& w : windows) {
         for (const auto& e : w.elements) {
+            if (view == "clickable" && !clickable_row(e)) continue;
             if (!control_match(e, controls)) continue;
-            if (!contains_ci(e.name, name)) continue;
-            if (!contains_ci(e.value, value)) continue;
-            if (!contains_ci(e.automation_id, automation_id)) continue;
-            if (!contains_ci(e.class_name, class_name)) continue;
-            out.push_back(e);
+            if (!control_type.empty() && compact_control_type(e.control_type) != compact_control_type(control_type))
+                continue;
+            if (!runtime_id.empty() && e.runtime_id != runtime_id) continue;
+            if (!ref.empty()) {
+                if (ref != element_ref(e, 0) && ref != element_ref(e, nth)) continue;
+            } else {
+                if (!contains_ci(e.name, name)) continue;
+                if (!contains_ci(e.value, value)) continue;
+                if (!automation_id.empty() && !equals_ci(e.automation_id, automation_id)) continue;
+                if (!contains_ci(e.class_name, class_name)) continue;
+            }
+            int score = 0;
+            if (!name.empty() && equals_ci(e.name, name)) score += 400;
+            else if (!name.empty()) score += 100;
+            if (!automation_id.empty() && equals_ci(e.automation_id, automation_id)) score += 500;
+            ranked.push_back({e, score});
         }
     }
+    std::sort(ranked.begin(), ranked.end(), [](const Ranked& a, const Ranked& b) {
+        return a.score > b.score;
+    });
+    std::vector<ai::ElementInfo> out;
+    out.reserve(ranked.size());
+    for (auto& row : ranked) out.push_back(std::move(row.e));
     return out;
+}
+
+void maybe_enable_hud(const nlohmann::json& args) {
+    if (json_bool(args, "hud"))
+        au::hud_enable(true, u2w(json_string(args, "hud_label")));
+}
+
+std::vector<ai::ElementInfo> find_elements_live(const nlohmann::json& args, std::string& err, bool* truncated = nullptr) {
+    nlohmann::json live = args;
+    live.erase("session_id");
+    const bool has_target = json_bool(live, "foreground") || !json_string(live, "process").empty() ||
+                            !json_string(live, "title").empty() || json_uint64(live, "hwnd") != 0 ||
+                            json_uint64(live, "pid") != 0;
+    if (!has_target) {
+        const std::string session_id = json_string(args, "session_id", "default");
+        auto it = g_sessions.find(session_id);
+        if (it == g_sessions.end() || !it->second.current_hwnd) {
+            err = "no live window to re-read before click";
+            return {};
+        }
+        live["hwnd"] = reinterpret_cast<std::uintptr_t>(it->second.current_hwnd);
+    }
+    return find_elements(live, err, truncated);
 }
 
 ExecuteResult do_app_inspect_dump(const nlohmann::json& args) {
@@ -345,16 +476,27 @@ ExecuteResult do_app_inspect_dump(const nlohmann::json& args) {
     session.windows = windows;
     if (!windows.empty() && windows.front().hwnd)
         session.current_hwnd = windows.front().hwnd;
+    else
+        session.current_hwnd = nullptr;
+    session.truncated = std::any_of(windows.begin(), windows.end(),
+                                    [](const ai::WindowDump& w) { return w.truncated; });
+    session.clickable = ai::is_clickable_view(query_from_args(args));
     ++session.revision;
     payload["session_id"] = session_id;
     payload["revision"] = session.revision;
     payload["windowCount"] = windows.size();
+    payload["truncated"] = std::any_of(windows.begin(), windows.end(),
+                                       [](const ai::WindowDump& w) { return w.truncated; });
+    if (ai::is_clickable_view(query_from_args(args)))
+        payload["view"] = "clickable";
     if (fmt == "json") {
         payload["windows"] = nlohmann::json::array();
         for (const auto& w : windows) {
             nlohmann::json jw = {{"pid", w.pid}, {"hwnd", reinterpret_cast<std::uintptr_t>(w.hwnd)},
                                  {"process", w2u(w.process)}, {"title", w2u(w.title)},
-                                 {"rect", rect_json(w.rect)}, {"elements", nlohmann::json::array()}};
+                                 {"rect", rect_json(w.rect)}, {"frameRect", rect_json(w.frame_rect)},
+                                 {"truncated", w.truncated},
+                                 {"elements", nlohmann::json::array()}};
             for (const auto& e : w.elements) jw["elements"].push_back(element_json(e));
             payload["windows"].push_back(std::move(jw));
         }
@@ -454,39 +596,162 @@ ExecuteResult do_app_screenshot(const nlohmann::json& args, const std::string& a
 }
 
 ExecuteResult do_app_click(const nlohmann::json& args) {
-    int x = json_int(args, "x", std::numeric_limits<int>::min());
-    int y = json_int(args, "y", std::numeric_limits<int>::min());
+    maybe_enable_hud(args);
+    const bool has_x = json_has_int(args, "x");
+    const bool has_y = json_has_int(args, "y");
+    const bool has_xw = json_has_int(args, "xw");
+    const bool has_yw = json_has_int(args, "yw");
+    if ((has_x || has_y) && !(has_x && has_y))
+        return fatal("app_click: screen coordinates require both x and y");
+    if ((has_xw || has_yw) && !(has_xw && has_yw))
+        return fatal("app_click: window-relative coordinates require both xw and yw");
+    const bool coord_mode = (has_x && has_y) || (has_xw && has_yw);
+    int x = 0;
+    int y = 0;
     nlohmann::json selected;
-    if (x == std::numeric_limits<int>::min() || y == std::numeric_limits<int>::min()) {
-        std::string err;
-        auto matches = find_elements(args, err);
-        if (!err.empty()) return fatal("app_click: " + err);
-        if (matches.empty()) return fatal("app_click: selector found no matching elements");
-        const int nth = json_int(args, "nth", 0);
-        if (nth < 0 || nth >= static_cast<int>(matches.size())) return fatal("app_click: nth is outside matches");
-        const auto& e = matches[static_cast<size_t>(nth)];
-        x = e.rect.x + e.rect.w / 2;
-        y = e.rect.y + e.rect.h / 2;
-        selected = element_json(e);
-    }
-    // Bring target window to foreground BEFORE clicking. Defensive against the
-    // focus-stealing class of bug: if the user clicked away to another app
-    // between the agent's last app_inspect_dump and now, a raw click lands on
-    // whatever's on top at those screen coords (which is NOT the agent's
-    // intended target). Skipped when no target hint is provided -- caller
-    // accepts the current foreground.
     HWND activated = nullptr;
     std::string fg_err;
-    if (!activate_target_if_specified(args, activated, fg_err))
-        return fatal("app_click: " + fg_err);
+    if (coord_mode) {
+        if (!activate_target_if_specified(args, activated, fg_err))
+            return fatal("app_click: " + fg_err);
+        if (has_xw && has_yw) {
+            HWND target = activated ? activated : current_app_hwnd(args);
+            RECT wr{};
+            if (!target || !::GetWindowRect(target, &wr))
+                return fatal("app_click: window-relative coords need an activated window");
+            x = wr.left + json_int(args, "xw");
+            y = wr.top + json_int(args, "yw");
+        } else {
+            x = json_int(args, "x");
+            y = json_int(args, "y");
+        }
+    } else {
+        std::string err;
+        bool truncated = false;
+        auto matches = find_elements(args, err, &truncated);
+        if (!err.empty()) return fatal("app_click: " + err);
+        if (matches.empty()) return fatal("app_click: selector found no matching elements");
+        const bool unique_enough = json_has_int(args, "nth");
+        if (matches.size() > 1 && !unique_enough)
+            return fatal("app_click: selector matched " + std::to_string(matches.size()) +
+                         " elements; pass nth to choose one");
+        const std::string session_id = json_string(args, "session_id", "default");
+        const bool clickable = media::strutil::lower_ascii(json_string(args, "view")) == "clickable" ||
+            (g_sessions.count(session_id) && g_sessions[session_id].clickable);
+        if (clickable && truncated)
+            return fatal("app_click: clickable dump is truncated; a named click cannot prove the match is unique");
+        const int nth = json_int(args, "nth", 0);
+        if (nth < 0 || nth >= static_cast<int>(matches.size())) return fatal("app_click: nth is outside matches");
+        auto e = matches[static_cast<size_t>(nth)];
+        std::string live_err;
+        bool live_truncated = false;
+        auto live_matches = find_elements_live(args, live_err, &live_truncated);
+        if (!live_err.empty()) return fatal("app_click: " + live_err);
+        if (clickable && live_truncated)
+            return fatal("app_click: live clickable dump is truncated; a named click cannot prove the match is unique");
+        if (live_matches.size() > 1 && !unique_enough)
+            return fatal("app_click: live selector matched " + std::to_string(live_matches.size()) +
+                         " elements; pass nth to choose one");
+        if (nth >= static_cast<int>(live_matches.size()))
+            return fatal("app_click: target element disappeared before click");
+        const auto& live = live_matches[static_cast<size_t>(nth)];
+        if (live.rect.x != e.rect.x || live.rect.y != e.rect.y ||
+            live.rect.w != e.rect.w || live.rect.h != e.rect.h)
+            return fatal("app_click: target moved before click");
+        if (live.name != e.name || live.control_type != e.control_type ||
+            live.automation_id != e.automation_id)
+            return fatal("app_click: target identity changed before click");
+        if (!e.runtime_id.empty() && !live.runtime_id.empty() && live.runtime_id != e.runtime_id)
+            return fatal("app_click: target runtime id changed before click");
+        e = live;
+        x = e.rect.x + e.rect.w / 2;
+        y = e.rect.y + e.rect.h / 2;
+        std::string hit_err;
+        if (!ai::point_hits_element(e, x, y, hit_err))
+            return fatal("app_click: " + hit_err);
+        selected = element_json(e);
+        selected["_before_value"] = w2u(e.value);
+        selected["_before_focused"] = e.focused;
+        selected["_before_toggle"] = w2u(e.toggle_state);
+        selected["_runtimeId"] = w2u(e.runtime_id);
+        selected["_has_invoke"] = e.has_invoke;
+        selected["_name"] = w2u(e.name);
+        selected["_controlType"] = w2u(e.control_type);
+        selected["_automationId"] = w2u(e.automation_id);
+        au::hud_set_target(e.rect.x, e.rect.y, e.rect.w, e.rect.h);
+        if (!activate_target_if_specified(args, activated, fg_err))
+            return fatal("app_click: " + fg_err);
+        if (!ai::point_hits_element(e, x, y, hit_err))
+            return fatal("app_click: " + hit_err);
+    }
     std::string err;
     const std::string button = json_string(args, "button", "left");
     const int count = json_int(args, "count", 1);
     const bool virtual_click = json_bool(args, "virtual");
-    if (!au::click_point(x, y, u2w(button), count, virtual_click, err))
+    bool invoked = false;
+    const bool try_invoke = !selected.is_null() && !virtual_click && count == 1 && button == "left" &&
+                            selected.value("_has_invoke", false);
+    if (try_invoke) {
+        std::string invoke_err;
+        ai::Query invoke_query = query_from_args(args);
+        if (const auto hwnd = json_uint64(selected, "hwnd"))
+            invoke_query.hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(hwnd));
+        invoked = ai::invoke_element(invoke_query,
+                                     u2w(selected.value("_name", "")),
+                                     u2w(selected.value("_controlType", "")),
+                                     u2w(selected.value("_automationId", "")),
+                                     invoke_err);
+        if (!invoked)
+            return fatal("app_click: " + (invoke_err.empty() ? std::string("invoke failed") : invoke_err));
+    } else if (!au::click_point(x, y, u2w(button), count, virtual_click, err)) {
         return fatal("app_click: " + err);
-    nlohmann::json payload{{"x", x}, {"y", y}, {"button", button}, {"count", count}, {"virtual", virtual_click}};
-    if (!selected.is_null()) payload["selected"] = std::move(selected);
+    }
+    nlohmann::json payload{{"x", x}, {"y", y}, {"button", button}, {"count", count},
+                           {"virtual", virtual_click}, {"invoked", invoked}};
+    if (!selected.is_null()) {
+        const std::string before_value = selected.value("_before_value", "");
+        const bool before_focused = selected.value("_before_focused", false);
+        const std::string before_toggle = selected.value("_before_toggle", "");
+        const std::wstring runtime_id = u2w(selected.value("_runtimeId", ""));
+        const std::wstring before_name = u2w(selected.value("_name", ""));
+        const std::wstring before_type = u2w(selected.value("_controlType", ""));
+        const std::wstring before_id = u2w(selected.value("_automationId", ""));
+        nlohmann::json changed = nullptr;
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            if (attempt) ::Sleep(40);
+            std::string after_err;
+            auto after = find_elements_live(args, after_err);
+            if (!after_err.empty()) continue;
+            const ai::ElementInfo* match = nullptr;
+            for (const auto& row : after) {
+                const bool same_runtime = !runtime_id.empty() && row.runtime_id == runtime_id;
+                const bool same_identity = row.name == before_name && row.control_type == before_type &&
+                                           row.automation_id == before_id;
+                if (same_runtime || (runtime_id.empty() && same_identity)) {
+                    match = &row;
+                    break;
+                }
+            }
+            if (!match) continue;
+            changed = w2u(match->value) != before_value || match->focused != before_focused ||
+                      w2u(match->toggle_state) != before_toggle;
+            selected = element_json(*match);
+            if (changed == true) break;
+        }
+        if (changed.is_null()) {
+            selected.erase("_before_value");
+            selected.erase("_before_focused");
+            selected.erase("_before_toggle");
+            selected.erase("_runtimeId");
+            selected.erase("_has_invoke");
+            selected.erase("_name");
+            selected.erase("_controlType");
+            selected.erase("_automationId");
+            payload["changedUnknown"] = true;
+        }
+        payload["changed"] = std::move(changed);
+        payload["selected"] = std::move(selected);
+    }
     if (activated) {
         remember_app_hwnd(args, activated);
         payload["activated"] = window_meta_json(activated);
@@ -531,13 +796,13 @@ HWND resolve_target_window(const nlohmann::json& args, std::string& err) {
     if (foreground) return ::GetForegroundWindow();
     if (!pid && title.empty() && process.empty()) return nullptr;
 
-    if (pid || !title.empty()) {
+    if ((pid || !title.empty()) && process.empty()) {
         HWND out = nullptr;
         if (au::find_window(pid, nullptr, title, out, err)) return out;
-        if (process.empty()) return nullptr;
-        err.clear();
+        return nullptr;
     }
     ai::Query q;
+    q.pid = pid;
     q.process_contains = process;
     q.title_contains = title;
     std::vector<ai::WindowDump> windows;
@@ -550,7 +815,23 @@ bool activate_target_if_specified(const nlohmann::json& args, HWND& used, std::s
     const bool process_only = current_app_hwnd(args) && !json_string(args, "process").empty() &&
                               json_uint64(args, "pid") == 0 && json_uint64(args, "hwnd") == 0 &&
                               json_string(args, "title").empty() && !json_bool(args, "foreground");
-    HWND target = process_only ? current_app_hwnd(args) : resolve_target_window(args, err);
+    HWND target = nullptr;
+    if (process_only) {
+        target = current_app_hwnd(args);
+        DWORD pid = 0;
+        ::GetWindowThreadProcessId(target, &pid);
+        ai::Query q;
+        q.hwnd = target;
+        q.process_contains = u2w(json_string(args, "process"));
+        std::vector<ai::WindowDump> windows;
+        std::string dump_err;
+        if (!ai::dump_windows(q, windows, dump_err) || windows.empty()) {
+            err = "cached window does not match the requested process";
+            return false;
+        }
+    } else {
+        target = resolve_target_window(args, err);
+    }
     if (!target && err.empty())
         target = current_app_hwnd(args);
     if (!target) {
@@ -601,6 +882,7 @@ ExecuteResult do_app_type(const nlohmann::json& args) {
     HWND used = nullptr;
     std::string err;
     if (!activate_target_if_specified(args, used, err)) return fatal("app_type: " + err);
+    if (!used) return fatal("app_type: requires hwnd, pid, process, title, or a prior target window");
     if (!au::type_text(u2w(text), err)) return fatal("app_type: " + err);
     nlohmann::json payload{{"chars", text.size()}};
     if (used) {
@@ -616,6 +898,7 @@ ExecuteResult do_app_hotkey(const nlohmann::json& args) {
     HWND used = nullptr;
     std::string err;
     if (!activate_target_if_specified(args, used, err)) return fatal("app_hotkey: " + err);
+    if (!used) return fatal("app_hotkey: requires hwnd, pid, process, title, or a prior target window");
     const auto parts = au::split_keys(u2w(keys));
     if (parts.empty()) return fatal("app_hotkey: keys did not parse");
     if (!au::send_hotkey(parts, err)) return fatal("app_hotkey: " + err);
@@ -844,6 +1127,8 @@ ExecuteResult do_app_batch(const nlohmann::json& args) {
     }
 
     ab::RunOptions opts;
+    opts.hud = json_bool(args, "hud");
+    opts.hud_label = json_string(args, "hud_label");
     opts.default_delay_ms = json_int(args, "default_delay_ms", json_int(args, "defaultDelayMs", 50));
     opts.default_wait_timeout_ms = json_int(args, "default_wait_timeout_ms",
                                             json_int(args, "defaultWaitTimeoutMs", 5000));
@@ -878,33 +1163,37 @@ ExecuteResult do_app_batch(const nlohmann::json& args) {
 }
 
 ExecuteResult do_app_close(const nlohmann::json& args) {
-    const bool force = json_bool(args, "force");
+    if (json_bool(args, "foreground"))
+        return fatal("app_close: foreground close is refused; pass hwnd, pid, process, or title");
 
-    std::string err;
-    HWND target = resolve_target_window(args, err);
-    DWORD pid = static_cast<DWORD>(json_uint64(args, "pid"));
-    if (target && pid == 0) ::GetWindowThreadProcessId(target, &pid);
-
-    if (!target && !pid)
-        return fatal("app_close: requires hwnd, pid, process, title, or foreground");
-    if (!target && pid && !force && !err.empty())
-        return fatal("app_close: " + err);
-
-    if (force) {
-        if (!pid) return fatal("app_close: force requires a resolvable pid");
-        HANDLE h = ::OpenProcess(PROCESS_TERMINATE, FALSE, pid);
-        if (!h) return fatal("app_close: OpenProcess failed");
-        const BOOL ok = ::TerminateProcess(h, 0);
-        ::CloseHandle(h);
-        if (!ok) return fatal("app_close: TerminateProcess failed");
-        return tool_ok("app_close", {{"pid", pid}, {"method", "terminate"}});
+    au::CloseAppOptions opts;
+    opts.hwnd = nullptr;
+    const std::uint64_t hwnd_raw = json_uint64(args, "hwnd");
+    if (hwnd_raw)
+        opts.hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(hwnd_raw));
+    opts.pid = static_cast<DWORD>(json_uint64(args, "pid"));
+    opts.title_contains = u2w(json_string(args, "title"));
+    opts.process_contains = u2w(json_string(args, "process"));
+    opts.force = json_bool(args, "force");
+    opts.wait_ms = json_int(args, "wait_ms", json_int(args, "waitMs", 2000));
+    if (!opts.hwnd && !opts.pid && opts.title_contains.empty() && opts.process_contains.empty()) {
+        HWND session = current_app_hwnd(args);
+        if (!session)
+            return fatal("app_close: requires hwnd, pid, process, title, or a prior target window");
+        opts.hwnd = session;
     }
 
-    if (!target) return fatal("app_close: no window resolved for graceful close (try force: true with pid)");
-    if (!::PostMessageW(target, WM_CLOSE, 0, 0))
-        return fatal("app_close: PostMessage(WM_CLOSE) failed");
-    nlohmann::json payload{{"hwnd", reinterpret_cast<std::uintptr_t>(target)}, {"method", "wm_close"}};
-    if (pid) payload["pid"] = pid;
+    const HWND session = current_app_hwnd(args);
+    au::CloseAppResult res;
+    std::string err;
+    if (!au::close_app(opts, res, err))
+        return fatal("app_close: " + err);
+    if (session && (!::IsWindow(session) || (opts.hwnd && session == opts.hwnd)))
+        forget_app_hwnd(args);
+    nlohmann::json payload{{"closed", res.closed}, {"killed", res.killed},
+                           {"method", res.killed ? "terminate" : "wm_close"}};
+    if (opts.hwnd) payload["hwnd"] = reinterpret_cast<std::uintptr_t>(opts.hwnd);
+    if (opts.pid) payload["pid"] = opts.pid;
     return tool_ok("app_close", std::move(payload));
 }
 #endif
@@ -932,7 +1221,7 @@ ToolDef make_app_inspect_dump() {
                     }
                 },
                 "session_id": {"type": "string", "description": "Cache key for this app tree. Default 'default'."},
-                "view": {"type": "string", "enum": ["actions", "editable", "cells", "all"], "description": "What to show. Default actions = buttons, menus, editable fields. Avoid all unless necessary."},
+                "view": {"type": "string", "enum": ["actions", "editable", "cells", "all", "clickable"], "description": "What to show. Default actions = buttons, menus, editable fields. clickable is the narrow named-control view. Avoid all unless necessary."},
                 "format": {"type": "string", "enum": ["md", "json"], "description": "Default md. json can be large."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Max elements to inspect/cache. Default 160."},
                 "text_max_chars": {"type": "integer", "minimum": 20, "maximum": 200000, "description": "Max chars per text/value field. Default 1200."},
@@ -963,7 +1252,7 @@ ToolDef make_app_inspect_find() {
                     "type": "object",
                     "description": "Preferred element selector.",
                     "properties": {
-                        "view": {"type": "string", "enum": ["actions", "editable", "cells", "all"]},
+                        "view": {"type": "string", "enum": ["actions", "editable", "cells", "all", "clickable"]},
                         "name": {"type": "string", "description": "Case-insensitive name substring, e.g. File, B4, Rich Text Window."},
                         "value": {"type": "string", "description": "Case-insensitive value substring."},
                         "automation_id": {"type": "string", "description": "AutomationId property - exact or substring match, highest priority."},
@@ -986,7 +1275,7 @@ ToolDef make_app_inspect_find() {
                 "nth": {"type": "integer", "minimum": 0, "description": "Optional zero-based match index to return as selected."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Only used for fresh inspect. Default 160."},
                 "probe_cells": {"type": "boolean"},
-                "view": {"type": "string", "enum": ["actions", "editable", "cells", "all"], "description": "Backward-compatible alias for query.view."},
+                "view": {"type": "string", "enum": ["actions", "editable", "cells", "all", "clickable"], "description": "Backward-compatible alias for query.view."},
                 "controls": {"type": "string", "description": "Advanced raw control filter."},
                 "name": {"type": "string", "description": "Backward-compatible alias for query.name."},
                 "value": {"type": "string", "description": "Backward-compatible alias for query.value."},
@@ -1045,7 +1334,7 @@ ToolDef make_app_click() {
                     "type": "object",
                     "description": "Element selector for click-by-element.",
                     "properties": {
-                        "view": {"type": "string", "enum": ["actions", "editable", "cells", "all"]},
+                        "view": {"type": "string", "enum": ["actions", "editable", "cells", "all", "clickable"]},
                         "ref": {"type": "string", "description": "Stable reference ID from prior element interaction. Format: 'ControlType:name_hash:automation_id_hash:nth'. Highest priority."},
                         "name": {"type": "string", "description": "Element name substring. Case-insensitive."},
                         "value": {"type": "string", "description": "Element value substring."},
@@ -1068,6 +1357,8 @@ ToolDef make_app_click() {
                 "button": {"type": "string", "enum": ["left", "right", "middle"]},
                 "count": {"type": "integer", "minimum": 1, "maximum": 10},
                 "virtual": {"type": "boolean", "description": "Post mouse messages instead of moving the physical cursor."},
+                "hud": {"type": "boolean", "description": "Show the controlled-by overlay, target border, and pointer marker."},
+                "hud_label": {"type": "string", "description": "Overlay label. Default: controlled by Tanit."},
                 "probe_cells": {"type": "boolean"}
             }
         })json")};
@@ -1099,9 +1390,10 @@ ToolDef make_app_open() {
 ToolDef make_app_type() {
     return ToolDef{
         "app_type",
-        "Type Unicode text into the currently focused control. "
-        "Pass pid / hwnd / title / process / foreground to first activate that window. "
-        "If no target is given, types into whatever has focus right now.",
+        "Type Unicode text into a targeted window. "
+        "Pass pid / hwnd / title / process / foreground to activate that window first. "
+        "If no target is given, reuses the session window from app_open or app_inspect_dump. "
+        "Fails when neither a selector nor a prior target window is available.",
         parse_schema(R"json({
             "type": "object",
             "properties": {
@@ -1119,9 +1411,9 @@ ToolDef make_app_type() {
 ToolDef make_app_hotkey() {
     return ToolDef{
         "app_hotkey",
-        "Send a hotkey combination to the focused (or activated) window. "
-        "Keys are joined with '+', e.g. 'ctrl+s', 'alt+f4', 'ctrl+shift+t', 'enter', 'win+r'. "
-        "Same target selectors as app_type.",
+        "Send a hotkey combination to a targeted window. "
+        "Keys are joined with '+', e.g. 'ctrl+s', 'ctrl+shift+t', 'enter', 'win+r'. "
+        "Same target selectors as app_type. Prefer app_close over alt+f4.",
         parse_schema(R"json({
             "type": "object",
             "properties": {
@@ -1177,7 +1469,7 @@ ToolDef make_app_batch() {
         "Far fewer round-trips/tokens than N separate calls. "
         "STEP ACTIONS: open-app, activate, click, drag, mouse-move, mouse-down, mouse-up, scroll, type, "
         "hotkey, key-down, key-up, key-press, wait, wait-element, click-element, clipboard-set, "
-        "clipboard-get, screenshot. Each step takes the same fields as the matching single-action tool "
+        "clipboard-get, screenshot, close. Each step takes the same fields as the matching single-action tool "
         "plus optional delayMs (sleep after the step). Per-step 'type' aliases 'action'. "
 
         "COORDINATES: any x,y step also accepts xw,yw (window-relative to the last-activated window). "
@@ -1237,7 +1529,9 @@ ToolDef make_app_batch() {
                 "steps": {"type": "array", "description": "Array of step objects, executed in order. Each has an 'action' (or 'type') field."},
                 "actions": {"type": "array", "description": "Alias for steps."},
                 "default_delay_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "description": "Sleep added after each step that does not set delayMs. Default 50."},
-                "continue_on_error": {"type": "boolean", "description": "If true, run remaining steps even after one fails. Default false."}
+                "continue_on_error": {"type": "boolean", "description": "If true, run remaining steps even after one fails. Default false."},
+                "hud": {"type": "boolean", "description": "Show the controlled-by overlay, target border, and pointer marker."},
+                "hud_label": {"type": "string", "description": "Overlay label. Default: controlled by Tanit."}
             }
         })json")};
 }
@@ -1246,18 +1540,19 @@ ToolDef make_app_close() {
     return ToolDef{
         "app_close",
         "Close a desktop window safely. Default sends WM_CLOSE (the app may show a save prompt). "
-        "Pass force: true (with pid) to TerminateProcess instead. "
-        "Resolve the target by hwnd, pid, or process/title selector — never close the foreground "
-        "blindly, as that can hit the wrong window.",
+        "Pass force: true to TerminateProcess only if that window stays open after wait_ms. "
+        "Resolve the target by hwnd, pid, process/title, or the session's prior window. "
+        "Foreground-only close is refused. Title/process must match one window unless hwnd or pid is set. "
+        "Prefer this over app_hotkey alt+f4.",
         parse_schema(R"json({
             "type": "object",
             "properties": {
                 "pid": {"type": "integer", "minimum": 0, "description": "Process id (e.g. from app_open)."},
                 "hwnd": {"type": "integer", "description": "Window handle (as integer) from a prior dump/find."},
-                "title": {"type": "string", "description": "Window-title substring (used with pid or alone)."},
-                "process": {"type": "string", "description": "Process-name substring (used when no pid/hwnd)."},
-                "foreground": {"type": "boolean", "description": "Close the current foreground window. Use sparingly."},
-                "force": {"type": "boolean", "description": "TerminateProcess instead of WM_CLOSE (requires pid). Default false."}
+                "title": {"type": "string", "description": "Window-title substring. Must be unique unless pid/hwnd is set."},
+                "process": {"type": "string", "description": "Process-name substring. Must be unique unless pid/hwnd is set."},
+                "force": {"type": "boolean", "description": "TerminateProcess if WM_CLOSE does not close the window. Default false."},
+                "wait_ms": {"type": "integer", "minimum": 0, "description": "Wait for the window to disappear. Default 2000."}
             }
         })json")};
 }
