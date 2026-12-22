@@ -442,8 +442,11 @@ std::vector<ai::ElementInfo> find_elements(const nlohmann::json& args, std::stri
 }
 
 void maybe_enable_hud(const nlohmann::json& args) {
-    if (json_bool(args, "hud"))
-        au::hud_enable(true, u2w(json_string(args, "hud_label")));
+    if (!json_bool(args, "hud", true)) {
+        au::hud_enable(false);
+        return;
+    }
+    au::hud_enable(true, u2w(json_string(args, "hud_label")));
 }
 
 std::vector<ai::ElementInfo> find_elements_live(const nlohmann::json& args, std::string& err, bool* truncated = nullptr) {
@@ -596,7 +599,6 @@ ExecuteResult do_app_screenshot(const nlohmann::json& args, const std::string& a
 }
 
 ExecuteResult do_app_click(const nlohmann::json& args) {
-    maybe_enable_hud(args);
     const bool has_x = json_has_int(args, "x");
     const bool has_y = json_has_int(args, "y");
     const bool has_xw = json_has_int(args, "xw");
@@ -1127,7 +1129,7 @@ ExecuteResult do_app_batch(const nlohmann::json& args) {
     }
 
     ab::RunOptions opts;
-    opts.hud = json_bool(args, "hud");
+    opts.hud = json_bool(args, "hud", true);
     opts.hud_label = json_string(args, "hud_label");
     opts.default_delay_ms = json_int(args, "default_delay_ms", json_int(args, "defaultDelayMs", 50));
     opts.default_wait_timeout_ms = json_int(args, "default_wait_timeout_ms",
@@ -1357,7 +1359,7 @@ ToolDef make_app_click() {
                 "button": {"type": "string", "enum": ["left", "right", "middle"]},
                 "count": {"type": "integer", "minimum": 1, "maximum": 10},
                 "virtual": {"type": "boolean", "description": "Post mouse messages instead of moving the physical cursor."},
-                "hud": {"type": "boolean", "description": "Show the controlled-by overlay, target border, and pointer marker."},
+                "hud": {"type": "boolean", "description": "Show the controlled-by overlay, target border, and pointer marker. Default true. Pass false to hide."},
                 "hud_label": {"type": "string", "description": "Overlay label. Default: controlled by Tanit."},
                 "probe_cells": {"type": "boolean"}
             }
@@ -1530,7 +1532,7 @@ ToolDef make_app_batch() {
                 "actions": {"type": "array", "description": "Alias for steps."},
                 "default_delay_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "description": "Sleep added after each step that does not set delayMs. Default 50."},
                 "continue_on_error": {"type": "boolean", "description": "If true, run remaining steps even after one fails. Default false."},
-                "hud": {"type": "boolean", "description": "Show the controlled-by overlay, target border, and pointer marker."},
+                "hud": {"type": "boolean", "description": "Show the controlled-by overlay, target border, and pointer marker. Default true. Pass false to hide."},
                 "hud_label": {"type": "string", "description": "Overlay label. Default: controlled by Tanit."}
             }
         })json")};
@@ -1582,6 +1584,10 @@ ExecuteResult execute(const std::string& name, const nlohmann::json& args, const
     if (name == "app_inspect_dump") return do_app_inspect_dump(args);
     if (name == "app_inspect_find") return do_app_inspect_find(args);
     if (name == "app_screenshot") return do_app_screenshot(args, agent_path_base);
+    if (name == "app_click" || name == "app_drag" || name == "app_open" ||
+        name == "app_type" || name == "app_hotkey" || name == "app_close" ||
+        name == "app_batch")
+        maybe_enable_hud(args);
     if (name == "app_click") return do_app_click(args);
     if (name == "app_drag") return do_app_drag(args);
     if (name == "app_open") return do_app_open(args);
