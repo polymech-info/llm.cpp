@@ -134,7 +134,7 @@ inline pm::server::ListenOptions node_listen_options(const AgentServerOptions& o
     out.http_workers = resolved_http_workers(o);
     out.payload_max = 500u * 1024u * 1024u;
     out.serve_api_key = o.serve_api_key;
-    out.serve_capabilities = {"files", "audio", "video", "chat", "tools"};
+    out.serve_capabilities = {"files", "audio", "video", "wake", "chat", "tools"};
     out.lan = o.lan;
     out.lan_port = o.lan_port;
     out.lan_name = o.lan_name;
