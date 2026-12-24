@@ -71,6 +71,7 @@ function(pm_llm_sources group out_var)
       "${_s}/security_review_host.cpp"
       "${_s}/chat_host_events.cpp"
       "${_s}/tools/inquire/InquireTools.cpp"
+      "${_s}/tools/inquire/InquireStream.cpp"
       "${_s}/agent_workflow.cpp"
       "${_s}/loopback_agent_client.cpp"
       "${_s}/decisions.cpp"
@@ -204,6 +205,7 @@ function(pm_llm_sources group out_var)
   elseif(group STREQUAL "android")
     set(_files
       "${_s}/agent.cpp"
+      "${_s}/server_options_cli.cpp"
       "${_s}/agent_launch.cpp"
       "${_s}/agent_factory.cpp"
       "${_s}/agent_feature.cpp"
@@ -254,6 +256,7 @@ function(pm_llm_sources group out_var)
       "${_s}/tools/browser_use/Tool_BrowserUse.cpp"
       "${_s}/tools/app_command/Tool_AppCommand.cpp"
       "${_s}/tools/mcp/McpBridge.cpp"
+      "${_s}/tools/inquire/InquireStream.cpp"
       "${_s}/tools/network/NetworkTools.cpp"
       "${_s}/tools/service/ServiceTools.cpp"
       "${_s}/tools/service/ServiceTools_Android.cpp"

@@ -128,6 +128,8 @@ std::uint64_t bind_stream_ask_emit(StreamAskEmit emit);
 void restore_stream_ask_emit(std::uint64_t ticket);
 bool resolve_stream_ask(const std::string& reply_json);
 void cancel_stream_ask();
+[[nodiscard]] bool stream_ask_bound() noexcept;
+Answer ask_via_stream(const Question& q);
 
 /// Install (idempotent) the stream UI backend used by serve. Safe when no emit
 /// is bound — falls through to `ask_cli` (headless error / reply-file).
