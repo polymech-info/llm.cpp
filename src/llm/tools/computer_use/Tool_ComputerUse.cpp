@@ -467,30 +467,178 @@ std::vector<ai::ElementInfo> find_elements_live(const nlohmann::json& args, std:
     return find_elements(live, err, truncated);
 }
 
+std::wstring element_delta_key(const ai::ElementInfo& e, int occurrence) {
+    if (!e.runtime_id.empty()) return L"rid:" + e.runtime_id;
+    return L"ref:" + element_ref(e, occurrence);
+}
+
+nlohmann::json compute_dump_delta(const std::vector<ai::WindowDump>& prev,
+                                  const std::vector<ai::WindowDump>& next,
+                                  const std::string& controls_filter,
+                                  bool clickable_only,
+                                  bool& any_change) {
+    any_change = false;
+
+    bool title_changed = false;
+    bool geometry_changed = false;
+    const bool window_count_changed = prev.size() != next.size();
+    if (window_count_changed) any_change = true;
+
+    const size_t min_w = std::min(prev.size(), next.size());
+    for (size_t i = 0; i < min_w; ++i) {
+        if (prev[i].hwnd != next[i].hwnd || prev[i].title != next[i].title)
+            title_changed = true;
+        if (prev[i].rect.x != next[i].rect.x || prev[i].rect.y != next[i].rect.y ||
+            prev[i].rect.w != next[i].rect.w || prev[i].rect.h != next[i].rect.h)
+            geometry_changed = true;
+    }
+    if (title_changed || geometry_changed) any_change = true;
+
+    auto index_elements = [&](const std::vector<ai::WindowDump>& wins) {
+        std::unordered_map<std::wstring, const ai::ElementInfo*> map;
+        std::unordered_map<std::wstring, int> seen;
+        for (const auto& w : wins) {
+            for (const auto& e : w.elements) {
+                if (clickable_only && !clickable_row(e)) continue;
+                if (!control_match(e, controls_filter)) continue;
+                const std::wstring base = e.runtime_id.empty() ? element_ref(e, 0) : e.runtime_id;
+                const int occ = seen[base]++;
+                map.emplace(element_delta_key(e, occ), &e);
+            }
+        }
+        return map;
+    };
+
+    const auto prev_map = index_elements(prev);
+    const auto next_map = index_elements(next);
+
+    nlohmann::json added = nlohmann::json::array();
+    nlohmann::json removed = nlohmann::json::array();
+    nlohmann::json changed = nlohmann::json::array();
+
+    for (const auto& [key, ne] : next_map) {
+        auto it = prev_map.find(key);
+        if (it == prev_map.end()) {
+            added.push_back(element_json(*ne));
+            any_change = true;
+            continue;
+        }
+        const ai::ElementInfo& pe = *it->second;
+        nlohmann::json diff = nlohmann::json::object();
+        if (pe.name != ne->name) diff["name"] = {{"before", w2u(pe.name)}, {"after", w2u(ne->name)}};
+        if (pe.value != ne->value) diff["value"] = {{"before", w2u(pe.value)}, {"after", w2u(ne->value)}};
+        if (pe.enabled != ne->enabled) diff["enabled"] = {{"before", pe.enabled}, {"after", ne->enabled}};
+        if (pe.offscreen != ne->offscreen) diff["offscreen"] = {{"before", pe.offscreen}, {"after", ne->offscreen}};
+        if (pe.focused != ne->focused) diff["focused"] = {{"before", pe.focused}, {"after", ne->focused}};
+        if (pe.toggle_state != ne->toggle_state)
+            diff["toggleState"] = {{"before", w2u(pe.toggle_state)}, {"after", w2u(ne->toggle_state)}};
+        if (pe.rect.x != ne->rect.x || pe.rect.y != ne->rect.y ||
+            pe.rect.w != ne->rect.w || pe.rect.h != ne->rect.h)
+            diff["rect"] = rect_json(ne->rect);
+        if (!diff.empty()) {
+            diff["index"] = ne->index;
+            diff["controlType"] = w2u(ne->control_type);
+            if (!ne->runtime_id.empty()) diff["runtimeId"] = w2u(ne->runtime_id);
+            if (!ne->name.empty() && !diff.contains("name")) diff["name"] = w2u(ne->name);
+            changed.push_back(std::move(diff));
+            any_change = true;
+        }
+    }
+
+    for (const auto& [key, pe] : prev_map) {
+        if (next_map.find(key) == next_map.end()) {
+            nlohmann::json rem = {
+                {"index", pe->index},
+                {"controlType", w2u(pe->control_type)},
+                {"name", w2u(pe->name)},
+            };
+            if (!pe->runtime_id.empty()) rem["runtimeId"] = w2u(pe->runtime_id);
+            removed.push_back(std::move(rem));
+            any_change = true;
+        }
+    }
+
+    return {
+        {"os_delta", {
+            {"title_changed", title_changed},
+            {"geometry_changed", geometry_changed},
+            {"window_count_changed", window_count_changed},
+        }},
+        {"added", std::move(added)},
+        {"removed", std::move(removed)},
+        {"changed", std::move(changed)},
+    };
+}
+
 ExecuteResult do_app_inspect_dump(const nlohmann::json& args) {
+    const ai::Query query = query_from_args(args);
     std::vector<ai::WindowDump> windows;
     std::string err;
-    if (!ai::dump_windows(query_from_args(args), windows, err))
+    if (!ai::dump_windows(query, windows, err))
         return fatal("app_inspect_dump: " + err);
     const std::string fmt = media::strutil::lower_ascii(json_string(args, "format", "md"));
-    nlohmann::json payload;
     const std::string session_id = json_string(args, "session_id", "default");
+    const bool has_since = json_has_int(args, "since_revision");
+    const int since_rev = has_since ? json_int(args, "since_revision", -1) : -1;
+    const bool clickable_view = ai::is_clickable_view(query);
+    const bool truncated = std::any_of(windows.begin(), windows.end(),
+                                       [](const ai::WindowDump& w) { return w.truncated; });
+
     auto& session = g_sessions[session_id];
+    const bool can_diff = has_since && since_rev > 0 && session.revision == since_rev;
+
+    if (can_diff) {
+        bool any_change = false;
+        const std::string controls = controls_from_view(args, "buttons,menus,editable");
+        nlohmann::json delta = compute_dump_delta(session.windows, windows, controls, clickable_view, any_change);
+        if (!any_change) {
+            nlohmann::json payload{
+                {"status", "unchanged"},
+                {"session_id", session_id},
+                {"revision", session.revision},
+                {"windowCount", windows.size()},
+                {"truncated", truncated},
+            };
+            if (clickable_view) payload["view"] = "clickable";
+            return tool_ok("app_inspect_dump", std::move(payload));
+        }
+        session.windows = std::move(windows);
+        session.current_hwnd = !session.windows.empty() ? session.windows.front().hwnd : nullptr;
+        session.truncated = truncated;
+        session.clickable = clickable_view;
+        ++session.revision;
+        nlohmann::json payload{
+            {"status", "delta"},
+            {"session_id", session_id},
+            {"since_revision", since_rev},
+            {"revision", session.revision},
+            {"windowCount", session.windows.size()},
+            {"truncated", truncated},
+            {"os_delta", std::move(delta["os_delta"])},
+            {"added", std::move(delta["added"])},
+            {"removed", std::move(delta["removed"])},
+            {"changed", std::move(delta["changed"])},
+        };
+        if (clickable_view) payload["view"] = "clickable";
+        return tool_ok("app_inspect_dump", std::move(payload));
+    }
+
+    nlohmann::json payload;
     session.windows = windows;
     if (!windows.empty() && windows.front().hwnd)
         session.current_hwnd = windows.front().hwnd;
     else
         session.current_hwnd = nullptr;
-    session.truncated = std::any_of(windows.begin(), windows.end(),
-                                    [](const ai::WindowDump& w) { return w.truncated; });
-    session.clickable = ai::is_clickable_view(query_from_args(args));
+    session.truncated = truncated;
+    session.clickable = clickable_view;
     ++session.revision;
+    payload["status"] = "full";
+    if (has_since) payload["delta_fallback"] = "stale_revision";
     payload["session_id"] = session_id;
     payload["revision"] = session.revision;
     payload["windowCount"] = windows.size();
-    payload["truncated"] = std::any_of(windows.begin(), windows.end(),
-                                       [](const ai::WindowDump& w) { return w.truncated; });
-    if (ai::is_clickable_view(query_from_args(args)))
+    payload["truncated"] = truncated;
+    if (clickable_view)
         payload["view"] = "clickable";
     if (fmt == "json") {
         payload["windows"] = nlohmann::json::array();
@@ -1223,6 +1371,7 @@ ToolDef make_app_inspect_dump() {
                     }
                 },
                 "session_id": {"type": "string", "description": "Cache key for this app tree. Default 'default'."},
+                "since_revision": {"type": "integer", "minimum": 1, "description": "Pass the previous revision from this session_id to return status:'unchanged' or a compact added/removed/changed delta instead of a full dump. Falls back to full dump if stale."},
                 "view": {"type": "string", "enum": ["actions", "editable", "cells", "all", "clickable"], "description": "What to show. Default actions = buttons, menus, editable fields. clickable is the narrow named-control view. Avoid all unless necessary."},
                 "format": {"type": "string", "enum": ["md", "json"], "description": "Default md. json can be large."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Max elements to inspect/cache. Default 160."},
