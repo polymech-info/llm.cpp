@@ -112,6 +112,16 @@ std::string resolve_source(const std::string& arg)
 
 // ── Response construction ─────────────────────────────────────────────────────
 
+bool history_has_tool_result(const std::vector<polymech::kbot::ChatMessage>& messages,
+                             const std::string& call_id)
+{
+    for (const auto& msg : messages) {
+        if (msg.role == "tool" && msg.tool_call_id == call_id)
+            return true;
+    }
+    return false;
+}
+
 /// Parse one script entry into an LLMResponse.
 /// Entry shape:
 ///   { "text": "...",
@@ -148,8 +158,8 @@ polymech::kbot::LLMResponse entry_to_response(const nlohmann::json& entry,
         }
     }
 
-    // Text is surfaced when no tool calls are present (terminal response).
-    if (res.tool_calls.empty() && entry.contains("text") && entry["text"].is_string())
+    // Keep accompanying text even when the round also yields tool calls.
+    if (entry.contains("text") && entry["text"].is_string())
         res.text = entry["text"].get<std::string>();
 
     // Synthetic provider metadata so the agent loop can stamp per-round tokens.
@@ -173,7 +183,7 @@ bool is_loopback_router(std::string_view router)
 }
 
 polymech::kbot::LLMResponse execute_chat_messages(
-    const std::vector<polymech::kbot::ChatMessage>& /*messages*/,
+    const std::vector<polymech::kbot::ChatMessage>& messages,
     const std::string& script_source,
     const nlohmann::json& /*tools*/,
     const nlohmann::json& /*tool_choice*/,
@@ -253,6 +263,41 @@ polymech::kbot::LLMResponse execute_chat_messages(
 
     logger::debug("loopback: serving entry " + std::to_string(round + 1)
                   + "/" + std::to_string(st.script.size()));
+
+    if (entry.contains("require_tool_result_id") && entry["require_tool_result_id"].is_string()) {
+        const std::string call_id = entry["require_tool_result_id"].get<std::string>();
+        if (!history_has_tool_result(messages, call_id)) {
+            polymech::kbot::LLMResponse res;
+            res.success = false;
+            res.error   = "loopback: missing tool result " + call_id;
+            return res;
+        }
+    }
+    if (entry.contains("require_image") && entry["require_image"].is_boolean()
+        && entry["require_image"].get<bool>()) {
+        bool saw_image = false;
+        for (const auto& msg : messages) {
+            if (!msg.content_parts.is_array())
+                continue;
+            for (const auto& part : msg.content_parts) {
+                if (!part.is_object())
+                    continue;
+                const std::string type = part.value("type", std::string{});
+                if (type == "input_image" || type == "image_url") {
+                    saw_image = true;
+                    break;
+                }
+            }
+            if (saw_image)
+                break;
+        }
+        if (!saw_image) {
+            polymech::kbot::LLMResponse res;
+            res.success = false;
+            res.error   = "loopback: missing image input";
+            return res;
+        }
+    }
 
     return entry_to_response(entry, round, st.script.size());
 }

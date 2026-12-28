@@ -6,6 +6,7 @@
 #include <memory>
 #include <atomic>
 #include <functional>
+#include <optional>
 
 namespace polymech {
 namespace kbot {
@@ -74,6 +75,10 @@ struct KBotOptions {
     std::string response_format_json;
     /** Optional per-call cancellation predicate polled by blocking LLM HTTP calls. */
     std::function<bool()> cancel_check;
+    /** Optional sampling temperature. Omitted unless the caller set it. */
+    std::optional<float> temperature;
+    /** Optional completion ceiling. Chat Completions sends this as max_tokens. */
+    std::optional<int> max_output_tokens;
 
     // Internal 
     std::string job_id;

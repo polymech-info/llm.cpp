@@ -44,6 +44,13 @@ struct ChatMessage {
      * function_call items they generated (enforced by reasoning models).
      */
     nlohmann::json responses_output_items = nlohmann::json::array();
+    /**
+     * Optional multimodal parts in Responses form:
+     *   [{"type":"input_text","text":"..."},{"type":"input_image","image_url":"..."}]
+     * Empty means `content` is plain text. Chat Completions serialization
+     * converts these to `text` / `image_url` parts.
+     */
+    nlohmann::json content_parts = nlohmann::json::array();
 };
 
 /**
@@ -216,6 +223,8 @@ private:
     /** Parsed in execute_chat; raw JSON from KBotOptions::response_format_json */
     std::string response_format_json_;
     std::function<bool()> cancel_check_;
+    std::optional<float> temperature_;
+    std::optional<int>   max_output_tokens_;
 };
 
 } // namespace kbot

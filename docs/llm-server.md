@@ -27,7 +27,7 @@ OpenDesign / other app
         │
         │ OpenAI-compatible
         │ POST /v1/chat/completions
-        │ POST /v1/responses          (same agent semantics)
+        │ POST /v1/responses          (Open Responses; client function tools)
         ▼
 ┌───────────────────────────────────────┐
 │ tanit-cli llm agent --serve           │
@@ -257,7 +257,7 @@ Today: `tools[]` is ignored (compat). When this surface is productized, **reject
 | GET | `/v1/models` | Presets as OpenAI model rows. Open on the direct HTTP port. The TLS hop requires a paired device or the serve key |
 | GET | `/v1/credit` | PixlWiz budget `{ ok, data:{ spend, max_budget } }`. `ok:false` when signed out |
 | POST | `/v1/chat/completions` | **Agent** endpoint. Non-stream + live `stream:true` SSE |
-| POST | `/v1/responses` | **Agent** endpoint (planned). Same Turn / tool loop. Not a provider proxy |
+| POST | `/v1/responses` | **Open Responses**. Client owns `type: "function"` tools. Hosted `tanit:*` / MCP run in-loop. Not the completions agent Turn |
 | GET | `/v1/host-tool-providers` | Loopback list of registered `IAgentToolProvider`s |
 | POST | `/v1/host-tool-providers` | Loopback register `{ id, url, token? }` HTTP provider |
 | GET | `/v1/chat/commands` | `{ ok, data }` launcher command catalog |
@@ -322,6 +322,7 @@ request does not demonstrate access to chat. An empty `--serve-api-key` and unse
 `TANIT_SERVE_API_KEY` leave no serve-key access, even if startup says `auth=off`.
 Protected routes require `Authorization: Bearer <serve-key>` or an authorized
 paired-device token with the appropriate grant. Missing credentials return 401.
+`--api-key` is the upstream provider credential. The HTTP bearer is `--serve-api-key`.
 Host-tool registration/listing, `POST /v1/browser/page-model/rank`, typeahead
 presets and name search require **both** a machine-local request and the serve
 key. Phone pairing does not grant local administration. See `desktop_gate.cpp`
@@ -662,7 +663,7 @@ Keep bind on loopback unless you intentionally expose the agent surface.
 - [x] `X-Tanit-Cwd` / body `cwd`
 - [x] Bearer `--serve-api-key` / `TANIT_SERVE_API_KEY`
 - [x] Desktop LAN: `_tanit._tcp`, TLS proxy, QR pairing, per-device revoke (`--lan` / `--pair`)
-- [ ] `POST /v1/responses` — same agent Turn, not a provider proxy
+- [x] `POST /v1/responses` — Open Responses (function tools + hosted `tanit:*` / MCP)
 - [x] `IAgentToolProvider` + process registry + `HostToolsFeature` + `tanit.tool_providers`
 - [ ] `--tool-provider` CLI whitelist (startup-trusted only)
 - [ ] Reject request `tools[]` with `unsupported_parameter` (stop silent ignore)

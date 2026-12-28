@@ -222,7 +222,7 @@ void RealtimeAgentBridge::run_agent_worker(std::string call_id, std::string goal
             const auto launch_overrides = media::runtime_settings::chat_launch_overrides();
             if (launch_overrides.no_mcp_tools)
                 turn.mcp_tools_enabled = false;
-            if (!turn.tool_policy_override_set) {
+            {
                 std::string gerr;
                 media::runtime_settings::apply_global_tool_policy_to_values(
                     turn.disabled_path_tools, turn.mcp_tools_enabled, turn.disabled_mcp_servers, gerr);

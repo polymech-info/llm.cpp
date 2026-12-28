@@ -97,7 +97,7 @@ void android_disable_stub_path_tools(std::vector<std::string>& names)
 void resolve_turn_tool_policy(Turn& turn)
 {
 #if FEATURE_HOME_LLM_TOOLS
-    if (!turn.tool_policy_override_set) {
+    {
         std::string gerr;
         media::runtime_settings::apply_global_tool_policy_to_values(
             turn.disabled_path_tools, turn.mcp_tools_enabled, turn.disabled_mcp_servers, gerr);
@@ -771,6 +771,10 @@ public:
     void on_prepare(Turn& turn, const ProviderSettings& provider, PreparedRun& run) override {
         if (provider.max_iterations <= 0)
             return;
+        if (turn.tool_providers_explicit && turn.tool_provider_ids.empty()) {
+            run.host_providers.clear();
+            return;
+        }
 
         if (run.host_providers.empty()) {
             run.host_providers =
@@ -908,7 +912,7 @@ public:
 
         // Per-server / per-tool filter: drop schemas from disabled servers so
         // they can never be granted via request_tools.
-        if ((!turn.disabled_mcp_servers.empty() || !turn.disabled_mcp_tools.empty()) && mcp_catalog.is_array()) {
+        if (mcp_catalog.is_array()) {
             std::unordered_set<std::string> disabled_slugs;
             disabled_slugs.reserve(turn.disabled_mcp_servers.size());
             for (const auto& key : turn.disabled_mcp_servers)
@@ -917,6 +921,14 @@ public:
             disabled_tools.reserve(turn.disabled_mcp_tools.size());
             for (const auto& key : turn.disabled_mcp_tools)
                 disabled_tools.insert(to_mcp_slug(key));
+            std::unordered_set<std::string> allowed_slugs;
+            for (const auto& key : turn.allowed_mcp_servers)
+                allowed_slugs.insert(to_mcp_slug(key));
+            std::unordered_set<std::string> allowed_tools;
+            for (const auto& key : turn.allowed_mcp_tools) {
+                allowed_tools.insert(to_mcp_slug(key));
+                allowed_tools.insert(key);
+            }
 
             nlohmann::json filtered = nlohmann::json::array();
             for (const auto& t : mcp_catalog) {
@@ -924,9 +936,20 @@ public:
                     const std::string fn  = t["function"].value("name", std::string{});
                     const std::string srv = mcp_server_slug_from_fn(fn);
                     if (!srv.empty() && disabled_slugs.count(srv))
-                        continue;  // drop this tool
-                    if (!srv.empty() && disabled_tools.count(fn))
-                        continue;  // drop this MCP function
+                        continue;
+                    if (!fn.empty() && disabled_tools.count(to_mcp_slug(fn)))
+                        continue;
+                    if (turn.mcp_server_allowlist_set
+                        && (srv.empty() || !allowed_slugs.count(srv)))
+                        continue;
+                    if (turn.mcp_tool_allowlist_set) {
+                        const auto sep = fn.find("__");
+                        const std::string bare = sep != std::string::npos ? fn.substr(sep + 2) : fn;
+                        if (!allowed_tools.count(fn) && !allowed_tools.count(bare)
+                            && !allowed_tools.count(to_mcp_slug(fn))
+                            && !allowed_tools.count(to_mcp_slug(bare)))
+                            continue;
+                    }
                 }
                 filtered.push_back(t);
             }

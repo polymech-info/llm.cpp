@@ -585,7 +585,7 @@ int pm_image_cmd_llm_agent(CLI::App& app, PmImageCliState& st,
 
     if (st.ag_dry) {
         media::llm::agent::Turn dry_turn = turn;
-        if (prov.max_iterations > 0 && !dry_turn.tool_policy_override_set) {
+        if (prov.max_iterations > 0) {
             std::string policy_err;
             media::runtime_settings::apply_global_tool_policy_to_values(
                 dry_turn.disabled_path_tools,

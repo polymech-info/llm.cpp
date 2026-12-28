@@ -232,6 +232,8 @@ static size_t approximate_openrouter_input_chars(
         n += m.role.size() + m.content.size() + m.tool_call_id.size();
         if (!m.tool_calls.empty())
             n += m.tool_calls.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace).size();
+        if (m.content_parts.is_array() && !m.content_parts.empty())
+            n += m.content_parts.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace).size();
     }
     if (tools.is_array() && !tools.empty())
         n += tools.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace).size();
@@ -271,6 +273,128 @@ static uint16_t openrouter_shrink_max_tokens_for_payload(uint16_t base_cap,
 static uint16_t openrouter_shrink_max_tokens_for_payload(uint16_t base_cap, size_t approx_chars)
 {
     return openrouter_shrink_max_tokens_for_payload(base_cap, approx_chars, false);
+}
+
+static std::string ascii_lower_copy(std::string_view in)
+{
+    std::string out(in);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+/** Reasoning models and LiteLLM→OpenRouter hops often 400 when temperature is set. */
+static bool model_omits_temperature(std::string_view model)
+{
+    const std::string m = ascii_lower_copy(model);
+    const auto has = [&](std::string_view needle) {
+        return m.find(needle) != std::string::npos;
+    };
+    return has("gpt-5") || has("/o1") || has("o1-") || m.rfind("o1", 0) == 0
+           || has("/o3") || has("o3-") || m.rfind("o3", 0) == 0
+           || has("/o4") || has("o4-") || m.rfind("o4", 0) == 0;
+}
+
+static std::optional<float> temperature_for_upstream(std::optional<float> requested,
+                                                     std::string_view model)
+{
+    if (!requested)
+        return std::nullopt;
+    if (model_omits_temperature(model))
+        return std::nullopt;
+    return requested;
+}
+
+static std::optional<uint16_t> clamp_max_tokens(std::optional<int> requested)
+{
+    if (!requested || *requested <= 0)
+        return std::nullopt;
+    const int capped = *requested > 65535 ? 65535 : *requested;
+    return static_cast<uint16_t>(capped);
+}
+
+static std::optional<uint16_t> max_tokens_for_upstream(std::string_view router,
+                                                       bool tool_agent_loop,
+                                                       const std::vector<ChatMessage>& messages,
+                                                       const nlohmann::json& tools,
+                                                       std::optional<int> requested)
+{
+    std::optional<uint16_t> cap = max_tokens_cap_for_router(router, tool_agent_loop);
+    if (cap && router == "openrouter") {
+        const size_t approx_in = approximate_openrouter_input_chars(messages, tools);
+        *cap = openrouter_shrink_max_tokens_for_payload(*cap, approx_in, tool_agent_loop);
+    }
+    const auto asked = clamp_max_tokens(requested);
+    if (asked && cap)
+        return static_cast<uint16_t>((std::min)(*cap, *asked));
+    if (asked)
+        return asked;
+    return cap;
+}
+
+static std::string image_url_from_part(const nlohmann::json& part)
+{
+    if (!part.is_object() || !part.contains("image_url"))
+        return {};
+    const auto& image = part["image_url"];
+    if (image.is_string())
+        return image.get<std::string>();
+    if (image.is_object() && image.contains("url") && image["url"].is_string())
+        return image["url"].get<std::string>();
+    return {};
+}
+
+static nlohmann::json chat_content_payload(const ChatMessage& m)
+{
+    if (!m.content_parts.is_array() || m.content_parts.empty()) {
+        if (m.content.empty() && !m.tool_calls.empty() && m.role == "assistant")
+            return nullptr;
+        return m.content;
+    }
+    nlohmann::json parts = nlohmann::json::array();
+    for (const auto& part : m.content_parts) {
+        if (!part.is_object())
+            continue;
+        const std::string type = part.value("type", std::string{});
+        if (type == "input_text" || type == "output_text" || type == "text") {
+            parts.push_back({{"type", "text"}, {"text", part.value("text", std::string{})}});
+            continue;
+        }
+        const std::string url = image_url_from_part(part);
+        if (!url.empty())
+            parts.push_back({{"type", "image_url"}, {"image_url", {{"url", url}}}});
+    }
+    if (parts.empty())
+        return m.content;
+    return parts;
+}
+
+static nlohmann::json responses_user_content(const ChatMessage& m)
+{
+    if (!m.content_parts.is_array() || m.content_parts.empty()) {
+        return nlohmann::json::array({
+            nlohmann::json{{"type", "input_text"}, {"text", m.content}},
+        });
+    }
+    nlohmann::json parts = nlohmann::json::array();
+    for (const auto& part : m.content_parts) {
+        if (!part.is_object())
+            continue;
+        const std::string type = part.value("type", std::string{});
+        if (type == "input_text" || type == "output_text" || type == "text") {
+            parts.push_back({{"type", "input_text"}, {"text", part.value("text", std::string{})}});
+            continue;
+        }
+        const std::string url = image_url_from_part(part);
+        if (!url.empty())
+            parts.push_back({{"type", "input_image"}, {"image_url", url}});
+    }
+    if (parts.empty()) {
+        parts.push_back({{"type", "input_text"}, {"text", m.content}});
+    }
+    return parts;
 }
 
 static std::string realtime_base_url_for(const std::string& base_url) {
@@ -334,7 +458,9 @@ LLMClient::LLMClient(const KBotOptions& opts)
       router_(opts.router),
       llm_timeout_ms_(opts.llm_timeout_ms),
       response_format_json_(opts.response_format_json),
-      cancel_check_(opts.cancel_check) {
+      cancel_check_(opts.cancel_check),
+      temperature_(opts.temperature),
+      max_output_tokens_(opts.max_output_tokens) {
     
     // Set default base_url_ according to client.ts mappings
     if (opts.base_url.empty()) {
@@ -799,12 +925,7 @@ LLMResponse LLMClient::execute_chat_messages(
         for (const auto& m : messages) {
             nlohmann::json j;
             j["role"] = m.role;
-            // OpenAI spec: assistant turns with tool_calls may carry null content.
-            if (m.content.empty() && !m.tool_calls.empty() && m.role == "assistant") {
-                j["content"] = nullptr;
-            } else {
-                j["content"] = m.content;
-            }
+            j["content"] = chat_content_payload(m);
             if (!m.tool_call_id.empty()) j["tool_call_id"] = m.tool_call_id;
             if (m.tool_calls.is_array() && !m.tool_calls.empty()) j["tool_calls"] = m.tool_calls;
             msgs.push_back(std::move(j));
@@ -826,14 +947,14 @@ LLMResponse LLMClient::execute_chat_messages(
 
     const auto t_start      = std::chrono::steady_clock::now();
     const bool is_tool_loop = tools.is_array() && !tools.empty();
-    std::optional<uint16_t> max_out = max_tokens_cap_for_router(router_, is_tool_loop);
+    std::optional<uint16_t> max_out =
+        max_tokens_for_upstream(router_, is_tool_loop, messages, tools, max_output_tokens_);
     if (max_out && router_ == "openrouter") {
-        const size_t approx_in = approximate_openrouter_input_chars(messages, tools);
-        *max_out = openrouter_shrink_max_tokens_for_payload(*max_out, approx_in, is_tool_loop);
-        logger::trace("LLMClient[chat]: openrouter approx_input_chars=" + std::to_string(approx_in)
-                     + " max_tokens=" + std::to_string(static_cast<unsigned>(*max_out))
+        logger::trace("LLMClient[chat]: openrouter max_tokens="
+                     + std::to_string(static_cast<unsigned>(*max_out))
                      + (is_tool_loop ? " (tool-loop)" : ""));
     }
+    const auto temperature = temperature_for_upstream(temperature_, target_model);
 
     ChatSseAcc stream_acc;
     ScopedLlmCancelCheck cancel_scope(&cancel_check_);
@@ -848,12 +969,12 @@ LLMResponse LLMClient::execute_chat_messages(
             target_model,
             convo,
             std::nullopt,    // function_call (legacy) — leave unset
-            std::nullopt,    // temperature
+            temperature,     // omit unless the caller set a safe value
             std::nullopt,    // top_p
             std::nullopt,    // n
             stream_cb,       // stream — set only when on_text_delta is provided
             std::nullopt,    // stop
-            max_out,         // max_tokens — lower on OpenRouter for agent/tool loops (large prompts)
+            max_out,         // max_tokens — OpenRouter cap, optionally lowered by the caller
             std::nullopt,    // presence_penalty
             std::nullopt,    // frequency_penalty
             std::nullopt,    // logit_bias
@@ -1644,9 +1765,7 @@ LLMResponse LLMClient::execute_responses(
                 input.push_back(nlohmann::json{
                     {"type",    "message"},
                     {"role",    "user"},
-                    {"content", nlohmann::json::array({
-                        nlohmann::json{{"type","input_text"},{"text", m.content}}
-                    })}
+                    {"content", responses_user_content(m)}
                 });
             } else if (m.role == "assistant") {
                 if (m.tool_calls.is_array() && !m.tool_calls.empty()) {
@@ -1716,17 +1835,17 @@ LLMResponse LLMClient::execute_responses(
         }
     }
 
-    if (router_ == "openrouter") {
-        const bool   is_tool_loop = (n_tools > 0);
-        const size_t approx_in    = approximate_openrouter_input_chars(messages, tools);
-        uint16_t     max_out      = max_tokens_cap_for_router(router_, is_tool_loop)
-                                      .value_or(static_cast<uint16_t>(1024));
-        max_out = openrouter_shrink_max_tokens_for_payload(max_out, approx_in, is_tool_loop);
-        request["max_output_tokens"] = static_cast<unsigned>(max_out);
-        logger::trace("LLMClient[responses]: openrouter approx_input_chars=" + std::to_string(approx_in)
-                     + " max_output_tokens=" + std::to_string(static_cast<unsigned>(max_out))
-                     + (is_tool_loop ? " (tool-loop)" : ""));
+    if (const auto max_out = max_tokens_for_upstream(router_, n_tools > 0, messages, tools,
+                                                     max_output_tokens_)) {
+        request["max_output_tokens"] = static_cast<unsigned>(*max_out);
+        if (router_ == "openrouter") {
+            logger::trace("LLMClient[responses]: openrouter max_output_tokens="
+                         + std::to_string(static_cast<unsigned>(*max_out))
+                         + (n_tools > 0 ? " (tool-loop)" : ""));
+        }
     }
+    if (const auto temperature = temperature_for_upstream(temperature_, target_model))
+        request["temperature"] = *temperature;
 
     if (plan_token)
         shape_chatgpt_plan_request(request);
@@ -2077,9 +2196,7 @@ LLMResponse LLMClient::execute_responses_stream(
                 input.push_back(nlohmann::json{
                     {"type",    "message"},
                     {"role",    "user"},
-                    {"content", nlohmann::json::array({
-                        nlohmann::json{{"type","input_text"},{"text", m.content}}
-                    })}
+                    {"content", responses_user_content(m)}
                 });
             } else if (m.role == "assistant") {
                 if (m.tool_calls.is_array() && !m.tool_calls.empty()) {
@@ -2140,6 +2257,13 @@ LLMResponse LLMClient::execute_responses_stream(
                 request["tool_choice"] = "auto";
         }
     }
+
+    if (const auto max_out = max_tokens_for_upstream(router_, n_tools > 0, messages, tools,
+                                                     max_output_tokens_)) {
+        request["max_output_tokens"] = static_cast<unsigned>(*max_out);
+    }
+    if (const auto temperature = temperature_for_upstream(temperature_, target_model))
+        request["temperature"] = *temperature;
 
     if (plan_token)
         shape_chatgpt_plan_request(request);

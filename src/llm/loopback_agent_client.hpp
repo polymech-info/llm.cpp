@@ -29,12 +29,14 @@ bool is_loopback_router(std::string_view router);
 ///   ]
 ///
 /// - `tool_calls[].arguments` may be an object or a JSON-encoded string.
-/// - When a round has both "text" and "tool_calls", tool_calls wins (loop continues).
+/// - A round may include both "text" and "tool_calls"; the loop still continues.
 /// - Round index advances per call (process-local, mutex-protected).
 /// - When the script changes (source string differs from last call), the index
 ///   resets to 0 so sequential test cases can each supply a fresh script.
 /// - When exhausted, returns a success response with empty tool_calls so the
 ///   loop terminates cleanly.
+/// - `require_tool_result_id` fails the round unless history already contains
+///   a tool message with that call id.
 /// - `cancel_check` / `timeout_ms` honoured for loop parity.
 ///
 /// Mirror signature of llama_client::execute_chat_messages so agent_factory

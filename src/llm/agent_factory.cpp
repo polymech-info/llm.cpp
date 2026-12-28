@@ -402,6 +402,25 @@ bool has_openai_tool(const nlohmann::json& tools, const std::string& name)
     return false;
 }
 
+bool name_in_list(const std::vector<std::string>& names, const std::string& name)
+{
+    const std::string target = canonical_tool_name(name);
+    for (const auto& item : names) {
+        if (canonical_tool_name(item) == target)
+            return true;
+    }
+    return false;
+}
+
+nlohmann::json denied_tool_envelope(const std::string& name, const std::string& reason)
+{
+    return nlohmann::json{
+        {"ok", false},
+        {"error", reason},
+        {"tool", canonical_tool_name(name)},
+    };
+}
+
 void append_request_tools_schema(nlohmann::json& tools)
 {
     if (!tools.is_array()) tools = nlohmann::json::array();
@@ -469,6 +488,30 @@ const nlohmann::json* find_mcp_catalog_tool(const nlohmann::json& catalog, const
     return nullptr;
 }
 
+bool authorize_hosted_tool(const Turn& working,
+                           const PreparedRun& prepared,
+                           const std::string& name,
+                           nlohmann::json& envelope)
+{
+    const std::string canon = canonical_tool_name(name);
+    if (working.path_tool_ceiling_set && !tool_name_starts_with(canon, "mcp_")
+        && canon != k_request_tools_name && !name_in_list(working.path_tool_ceiling, canon)
+        && !find_host_tool(prepared.host_providers, name)) {
+        envelope = denied_tool_envelope(name, "tool is outside the authorized scope for this turn");
+        return false;
+    }
+    if (name_in_list(working.ask_path_tools, canon) && !working.tool_consent_auto_allow) {
+        envelope = denied_tool_envelope(name, "tool requires consent");
+        return false;
+    }
+    if (tool_name_starts_with(canon, "mcp_")
+        && !find_mcp_catalog_tool(prepared.mcp_tool_catalog, canon)) {
+        envelope = denied_tool_envelope(name, "MCP tool is not authorized for this turn");
+        return false;
+    }
+    return true;
+}
+
 std::vector<nlohmann::json> preserve_mcp_tools(const nlohmann::json& tools)
 {
     std::vector<nlohmann::json> out;
@@ -491,7 +534,38 @@ void rebuild_progressive_tools(Turn& working, PreparedRun& prepared)
         for (const auto& host_tool : prepared.host_tool_schemas)
             rebuilt.push_back(host_tool);
     }
-    append_request_tools_schema(rebuilt);
+    std::unordered_set<std::string> client_names;
+    if (working.client_function_tools.is_array()) {
+        for (const auto& schema : working.client_function_tools) {
+            if (!schema.is_object() || !schema.contains("function") || !schema["function"].is_object())
+                continue;
+            const std::string fn_name = canonical_tool_name(schema["function"].value("name", std::string{}));
+            if (!fn_name.empty())
+                client_names.insert(fn_name);
+        }
+    }
+    if (!client_names.empty() && rebuilt.is_array()) {
+        nlohmann::json hosted = nlohmann::json::array();
+        for (const auto& tool : rebuilt) {
+            const std::string name = canonical_tool_name(openai_tool_name(tool));
+            if (!name.empty() && client_names.count(name))
+                continue;
+            hosted.push_back(tool);
+        }
+        rebuilt = std::move(hosted);
+    }
+    if (working.client_function_tools.is_array()) {
+        for (const auto& schema : working.client_function_tools) {
+            if (!schema.is_object() || !schema.contains("function") || !schema["function"].is_object())
+                continue;
+            const std::string fn_name = schema["function"].value("name", std::string{});
+            if (fn_name.empty() || has_openai_tool(rebuilt, fn_name))
+                continue;
+            rebuilt.push_back(schema);
+        }
+    }
+    if (working.allow_request_tools)
+        append_request_tools_schema(rebuilt);
     prepared.tools = std::move(rebuilt);
 }
 
@@ -557,6 +631,14 @@ nlohmann::json handle_request_tools(Turn& working,
     valid.reserve(requested_path.size());
     for (const auto& def : path::tool_catalog_allowing(requested_path, working.disabled_path_tools))
         valid.push_back(canonical_tool_name(def.name));
+    if (working.path_tool_ceiling_set) {
+        std::vector<std::string> scoped;
+        for (const auto& name : valid) {
+            if (name_in_list(working.path_tool_ceiling, name))
+                scoped.push_back(name);
+        }
+        valid = std::move(scoped);
+    }
     std::unordered_set<std::string> valid_set(valid.begin(), valid.end());
 
     for (auto& n : working.allowed_path_tools)
@@ -588,7 +670,8 @@ nlohmann::json handle_request_tools(Turn& working,
         if (name == "search_index" || name == "search_query" || name == "search_detail")
             granted_search = true;
     }
-    if (granted_search && !active.count("write_file")) {
+    if (granted_search && !active.count("write_file")
+        && (!working.path_tool_ceiling_set || name_in_list(working.path_tool_ceiling, "write_file"))) {
         bool write_ok = false;
         for (const auto& def : path::tool_catalog_allowing(
                  std::vector<std::string>{"write_file"}, working.disabled_path_tools)) {
@@ -678,7 +761,8 @@ nlohmann::json handle_request_tools(Turn& working,
                     break;
                 }
             }
-            if (run_ok && !active.count("run")) {
+            if (run_ok && !active.count("run")
+                && (!working.path_tool_ceiling_set || name_in_list(working.path_tool_ceiling, "run"))) {
                 working.allowed_path_tools.push_back("run");
                 prepared.progressive_granted_path_tools.push_back("run");
                 active.insert("run");
@@ -1381,8 +1465,10 @@ Result Agent::run(const Turn&             turn,
     detail::sanitize_json_utf8_strings(working.planner_meta);
     PreparedRun prepared;
     prepared.cb = on_event;
-    prepared.host_providers =
-        tool_providers::resolve(opts_.tool_providers, working.tool_provider_ids);
+    if (!working.tool_providers_explicit || !working.tool_provider_ids.empty()) {
+        prepared.host_providers =
+            tool_providers::resolve(opts_.tool_providers, working.tool_provider_ids);
+    }
     for (const auto& extra : working.extra_tool_providers) {
         if (!extra || extra->id().empty())
             continue;
@@ -1426,11 +1512,30 @@ Result Agent::run(const Turn&             turn,
         f->on_prepare(working, provider, prepared);
     }
 
+    if (working.client_function_tools.is_array() && !working.client_function_tools.empty()) {
+        if (!prepared.tools.is_array())
+            prepared.tools = nlohmann::json::array();
+        for (const auto& schema : working.client_function_tools) {
+            if (!schema.is_object() || !schema.contains("function") || !schema["function"].is_object())
+                continue;
+            const std::string fn_name = schema["function"].value("name", std::string{});
+            if (fn_name.empty())
+                continue;
+            if (has_openai_tool(prepared.tools, fn_name)) {
+                res.ok = false;
+                res.error = "client function name collides with a hosted tool: " + fn_name;
+                finish_features();
+                return res;
+            }
+            prepared.tools.push_back(schema);
+        }
+    }
+
     // Offer request_tools on every tool-capable turn. Skills and other resource
     // metadata may identify a required schema even when the planner is disabled;
     // the grant path remains the enabled global catalog. Text-only realtime
     // (max_iterations <= 0) stays without tools.
-    if (provider.max_iterations > 0)
+    if (provider.max_iterations > 0 && working.allow_request_tools)
         append_request_tools_schema(prepared.tools);
 
     if (working.planner_enabled)
@@ -1542,25 +1647,67 @@ Result Agent::run(const Turn&             turn,
     std::vector<polymech::kbot::ChatMessage> messages;
     if (!prepared.system_prompt_is_null)
         messages.push_back({"system", prepared.system_prompt, {}, nlohmann::json()});
-    const auto client_seed = detail::usable_seed_messages(working.seed_chat_messages);
-    const bool client_owns =
-        working.chat_history_policy == Turn::ChatHistoryPolicy::ClientOnly;
-    if (client_owns || !client_seed.empty()) {
-        for (const auto& prior : client_seed)
-            messages.push_back({prior.role, prior.content, {}, nlohmann::json()});
-    } else if (pm::llm::has_feature(working.structured_memory_features,
-                                    pm::llm::StructuredMemoryFeature::InjectRecentMessages)) {
-        for (const auto& prior : detail::recent_dialogue_messages(
-                 working.memory_state, working.user_prompt, working.recent_events)) {
-            if (prior.content.empty())
+    if (working.preserve_tool_history_messages && working.seed_chat_messages.is_array()) {
+        for (const auto& item : working.seed_chat_messages) {
+            if (!item.is_object())
                 continue;
-            messages.push_back({prior.role, prior.content, {}, nlohmann::json()});
+            const std::string role = item.value("role", std::string{});
+            if (role == "system" || role.empty())
+                continue;
+            polymech::kbot::ChatMessage cm;
+            cm.role = role;
+            if (item.contains("content") && item["content"].is_string())
+                cm.content = item["content"].get<std::string>();
+            else if (item.contains("content") && item["content"].is_array()) {
+                cm.content_parts = item["content"];
+                for (const auto& part : cm.content_parts) {
+                    if (!part.is_object())
+                        continue;
+                    const std::string type = part.value("type", std::string{});
+                    if ((type == "input_text" || type == "output_text" || type == "text" || type.empty())
+                        && part.contains("text") && part["text"].is_string())
+                        cm.content += part["text"].get<std::string>();
+                }
+            } else if (item.contains("content") && !item["content"].is_null())
+                cm.content = item["content"].dump();
+            if (item.contains("tool_call_id") && item["tool_call_id"].is_string())
+                cm.tool_call_id = item["tool_call_id"].get<std::string>();
+            if (item.contains("tool_calls") && item["tool_calls"].is_array())
+                cm.tool_calls = item["tool_calls"];
+            messages.push_back(std::move(cm));
         }
+        if (!working.user_prompt.empty())
+            messages.push_back({"user", working.user_prompt, {}, nlohmann::json()});
+    } else {
+        const auto client_seed = detail::usable_seed_messages(working.seed_chat_messages);
+        const bool client_owns =
+            working.chat_history_policy == Turn::ChatHistoryPolicy::ClientOnly;
+        if (client_owns || !client_seed.empty()) {
+            for (const auto& prior : client_seed)
+                messages.push_back({prior.role, prior.content, {}, nlohmann::json()});
+        } else if (pm::llm::has_feature(working.structured_memory_features,
+                                        pm::llm::StructuredMemoryFeature::InjectRecentMessages)) {
+            for (const auto& prior : detail::recent_dialogue_messages(
+                     working.memory_state, working.user_prompt, working.recent_events)) {
+                if (prior.content.empty())
+                    continue;
+                messages.push_back({prior.role, prior.content, {}, nlohmann::json()});
+            }
+        }
+        messages.push_back({"user",   working.user_prompt,     {}, nlohmann::json()});
     }
-    messages.push_back({"user",   working.user_prompt,     {}, nlohmann::json()});
 
-    for (const auto& m : messages)
-        res.transcript["messages"].push_back({{"role", m.role}, {"content", m.content}});
+    for (const auto& m : messages) {
+        nlohmann::json tm{{"role", m.role},
+                          {"content", m.content_parts.is_array() && !m.content_parts.empty()
+                                          ? m.content_parts
+                                          : nlohmann::json(m.content)}};
+        if (!m.tool_call_id.empty())
+            tm["tool_call_id"] = m.tool_call_id;
+        if (m.tool_calls.is_array() && !m.tool_calls.empty())
+            tm["tool_calls"] = m.tool_calls;
+        res.transcript["messages"].push_back(std::move(tm));
+    }
 
     // Cancellation: the process-global Ctrl+C flag OR this turn's own cancel
     // signal (lets a single run be stopped in isolation — e.g. a voice-delegated
@@ -1599,8 +1746,10 @@ Result Agent::run(const Turn&             turn,
         && pm::tanit_auth::router_base(opts.base_url))
         opts.request_bearer = {pm_zitadel_oauth_read_access_token, pm_zitadel_oauth_report_rejected};
     opts.model          = provider.model;
-    opts.llm_timeout_ms = provider.timeout_ms;
-    opts.cancel_check   = interrupted;
+    opts.llm_timeout_ms     = provider.timeout_ms;
+    opts.cancel_check       = interrupted;
+    opts.temperature        = provider.temperature;
+    opts.max_output_tokens  = provider.max_output_tokens;
     std::unique_ptr<polymech::kbot::LLMClient> kbot_client;
     if (!use_local_llama)
         kbot_client = std::make_unique<polymech::kbot::LLMClient>(opts);
@@ -1617,8 +1766,22 @@ Result Agent::run(const Turn&             turn,
                      : provider.streaming_mode == LlmStreamingMode::Off ? "off"
                      : "auto"));
 
-    nlohmann::json tool_choice;  // null → let the model decide ("auto")
+    nlohmann::json tool_choice = working.tool_choice_override;  // null → let the model decide ("auto")
+    const bool tool_choice_is_none =
+        tool_choice.is_string() && tool_choice.get<std::string>() == "none";
+    if (tool_choice_is_none)
+        prepared.tools = nlohmann::json::array();
 
+        std::unordered_set<std::string> client_function_names;
+    if (working.client_function_tools.is_array()) {
+        for (const auto& schema : working.client_function_tools) {
+            if (schema.is_object() && schema.contains("function") && schema["function"].is_object()) {
+                const std::string fn = canonical_tool_name(schema["function"].value("name", std::string{}));
+                if (!fn.empty())
+                    client_function_names.insert(fn);
+            }
+        }
+    }
     // ── Phase 4: LLM + tool loop ──────────────────────────────────────────────
     const int max_iter = std::max(1, provider.max_iterations);
     std::string prev_response_id;
@@ -1874,6 +2037,9 @@ Result Agent::run(const Turn&             turn,
         if (!resp.finish_reason.empty())
             res.llm_finish_reason = resp.finish_reason;
 
+        if (tool_choice_is_none && !resp.tool_calls.empty())
+            resp.tool_calls.clear();
+
         // Final text — no more tool calls ——————————————————————————————————
         if (resp.tool_calls.empty()) {
             res.final_text = resp.text;
@@ -1922,6 +2088,38 @@ Result Agent::run(const Turn&             turn,
                                               {"content",    nullptr},
                                               {"tool_calls", tc_array}});
 
+        // Partition client-executed function tools (Open Responses) from
+        // host-executed Tanit / MCP tools. Any host tools in the same batch
+        // execute first, then client calls are yielded cleanly to the caller.
+        std::vector<ClientFunctionCall> yielded_client_calls;
+        if (!client_function_names.empty()) {
+            std::vector<polymech::kbot::ToolCall> server_calls;
+            server_calls.reserve(resp.tool_calls.size());
+            for (auto& tc : resp.tool_calls) {
+                if (client_function_names.count(canonical_tool_name(tc.name))) {
+                    ClientFunctionCall out_call;
+                    out_call.call_id = tc.id;
+                    out_call.name    = tc.name;
+                    out_call.arguments_json = tc.arguments.is_string()
+                        ? tc.arguments.get<std::string>()
+                        : tc.arguments.dump();
+                    yielded_client_calls.push_back(std::move(out_call));
+                } else {
+                    server_calls.push_back(std::move(tc));
+                }
+            }
+            resp.tool_calls = std::move(server_calls);
+        }
+        if (resp.tool_calls.empty() && !yielded_client_calls.empty()) {
+            res.pending_client_tool_calls = std::move(yielded_client_calls);
+            if (!resp.text.empty())
+                res.final_text = resp.text;
+            res.ok = true;
+            finish_features();
+            (void)detail::emit(prepared.cb, Event{Event::Done, "", "", nlohmann::json()});
+            return res;
+        }
+
         // Dispatch tool calls ——————————————————————————————————————————————
         const std::string interrupt_msg = "interrupted (Ctrl+C)";
         std::unordered_set<std::string> create_command_labels_this_turn;
@@ -1932,7 +2130,8 @@ Result Agent::run(const Turn&             turn,
         std::size_t browser_tools_dispatched = 0;
 #endif
 
-        if (working.parallel_tool_dispatch && resp.tool_calls.size() > 1
+        if (working.parallel_tool_dispatch && yielded_client_calls.empty()
+                && resp.tool_calls.size() > 1
                 && !response_has_request_tools(resp)
 #if defined(FEATURE_BROWSER) && FEATURE_BROWSER
                 && !response_has_browser_use_tools(resp)
@@ -2123,7 +2322,7 @@ Result Agent::run(const Turn&             turn,
                 }
 #endif
                 par_futures.push_back(std::async(std::launch::async,
-                    [&par_inputs, i, &prepared,
+                    [&par_inputs, i, &prepared, &working,
                      task_id = working.task_id,
                      folder_hint = working.folder_hint,
                      cancel_signal = working.cancel_signal,
@@ -2161,7 +2360,9 @@ Result Agent::run(const Turn&             turn,
                         r.name       = in.name;
                         r.args_valid = true;
                         const auto t = std::chrono::steady_clock::now();
-                        if (dispatch_host_tool(prepared, task_id, folder_hint, in.name, in.args,
+                        if (!authorize_hosted_tool(working, prepared, in.name, r.tool_result_envelope)) {
+                            r.envelope_str = detail::safe_json_dump(r.tool_result_envelope);
+                        } else if (dispatch_host_tool(prepared, task_id, folder_hint, in.name, in.args,
                                                r.tool_result_envelope, r.envelope_str)) {
                         } else if (prepared.mcp_bridge
                                 && prepared.mcp_bridge->is_mcp_openai_function(in.name)) {
@@ -2693,7 +2894,9 @@ Result Agent::run(const Turn&             turn,
 
             begin_run_ui();
 
-            if (dispatch_host_tool(prepared, working.task_id, working.folder_hint, tc.name, args,
+            if (!authorize_hosted_tool(working, prepared, tc.name, tool_result_envelope)) {
+                envelope_str = detail::safe_json_dump(tool_result_envelope);
+            } else if (dispatch_host_tool(prepared, working.task_id, working.folder_hint, tc.name, args,
                                    tool_result_envelope, envelope_str)) {
             } else if (prepared.mcp_bridge
                     && prepared.mcp_bridge->is_mcp_openai_function(tc.name)) {
@@ -2797,6 +3000,16 @@ Result Agent::run(const Turn&             turn,
 #endif
         } // end serial for
         } // end else (serial dispatch)
+
+        if (!yielded_client_calls.empty()) {
+            res.pending_client_tool_calls = std::move(yielded_client_calls);
+            if (!resp.text.empty())
+                res.final_text = resp.text;
+            res.ok = true;
+            finish_features();
+            (void)detail::emit(prepared.cb, Event{Event::Done, "", "", nlohmann::json()});
+            return res;
+        }
     }
 
     // Exhausted max_iterations.

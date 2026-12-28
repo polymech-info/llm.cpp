@@ -35,6 +35,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -152,6 +153,12 @@ struct Turn {
     /// MCP server names (mcp.json keys) to suppress for this turn. Empty = all servers active.
     /// Applied by McpFeature after AgentMcpBridge::try_create merges all servers.
     std::vector<std::string> disabled_mcp_servers;
+    /// When true, only `allowed_mcp_servers` may run. Empty then means no MCP servers.
+    bool mcp_server_allowlist_set = false;
+    std::vector<std::string> allowed_mcp_servers;
+    /// When true, only `allowed_mcp_tools` may run. Empty then means no MCP tools.
+    bool mcp_tool_allowlist_set = false;
+    std::vector<std::string> allowed_mcp_tools;
     /// When true, disabled_path_tools / mcp_tools_enabled / disabled_mcp_servers are
     /// already the complete policy for this turn; skip the persisted global tools policy.
     bool tool_policy_override_set = false;
@@ -180,8 +187,21 @@ struct Turn {
     /// to the full catalog. Zero/negative means the default planner budget.
     int planner_schema_budget = 8;
     /// Host / app tool providers to attach this turn (ids from the process
-    /// registry or AgentOptions). Empty = all registered providers.
+    /// registry or AgentOptions). Empty = all registered providers unless
+    /// `tool_providers_explicit` is true (empty then means zero host providers).
     std::vector<std::string> tool_provider_ids;
+    bool                     tool_providers_explicit = false;
+    /// Client-executed OpenAI function schemas (Open Responses `type: "function"`).
+    /// Appended to `prepared.tools`; when invoked by the model, yielded in
+    /// `Result::pending_client_tool_calls` instead of executed on the host.
+    nlohmann::json           client_function_tools = nlohmann::json::array();
+    /// Explicit OpenAI `tool_choice` override (null = default `"auto"`).
+    nlohmann::json           tool_choice_override = nullptr;
+    /// When false, `request_tools` is not appended to `prepared.tools`.
+    bool                     allow_request_tools = true;
+    /// When true, `seed_chat_messages` may carry `assistant` `tool_calls` and `tool`
+    /// result messages verbatim, and an empty `user_prompt` is not appended.
+    bool                     preserve_tool_history_messages = false;
     /// Providers attached for this turn only. They are not added to the
     /// process registry, so other turns do not see them. Same merge as the
     /// agent server's host providers: schemas are appended after the path
@@ -192,6 +212,13 @@ struct Turn {
     /// True when the planner made an explicit path-tool decision. This lets an
     /// empty allowlist mean "no path tools needed" instead of "fall back to all".
     bool planner_path_tool_allowlist_set = false;
+    /// Hard ceiling for this turn. `request_tools` and execution may not exceed it.
+    bool path_tool_ceiling_set = false;
+    std::vector<std::string> path_tool_ceiling;
+    /// Path tools whose grant verdict is Ask. Execution requires consent.
+    std::vector<std::string> ask_path_tools;
+    /// When true, Ask tools may run without an interactive prompt (`--consent-ui auto-allow`).
+    bool tool_consent_auto_allow = false;
     /// Debug/log metadata from the planner pass.
     nlohmann::json planner_meta = nlohmann::json::object();
 
@@ -391,6 +418,9 @@ struct ProviderSettings {
     std::string ai_consent_model;
     // Credential provenance, not inferred from the router name (LAN also uses "tanit").
     bool use_tanit_login = false;
+    /// Optional request sampling. Unset means omit the field upstream.
+    std::optional<float> temperature;
+    std::optional<int>   max_output_tokens;
 };
 
 struct Event {
@@ -452,6 +482,12 @@ struct Event {
 /// at the next iteration boundary.
 using EventCallback = std::function<bool(const Event&)>;
 
+struct ClientFunctionCall {
+    std::string call_id;
+    std::string name;
+    std::string arguments_json;
+};
+
 struct Result {
     bool           ok = false;
     std::string    error;
@@ -460,6 +496,8 @@ struct Result {
     std::string    llm_finish_reason;
     bool           cancelled = false;
     int            iterations = 0;
+    /// Client-executed `type: "function"` calls yielded to the caller (Open Responses).
+    std::vector<ClientFunctionCall> pending_client_tool_calls;
     nlohmann::json transcript;       // full {messages:[…], summary} for debug/UI
     /**
      * Aggregated LLM telemetry from each successful chat completion in this turn
