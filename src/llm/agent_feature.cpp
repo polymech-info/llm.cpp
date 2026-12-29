@@ -1560,6 +1560,7 @@ void apply_planner_tool_selection(Turn& turn, const ProviderSettings& provider)
          << "\nUser goal:\n" << turn.user_prompt << "\n";
     if (!turn.folder_hint.empty())
         user << "\nFolder context: " << turn.folder_hint << "\n";
+    detail::append_live_share_hint(user, turn);
     if (!turn.selection.empty()) {
         user << "\nSelected paths:\n";
         for (const auto& p : turn.selection)

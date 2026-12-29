@@ -37,6 +37,9 @@
 #include "pm/video/capture.hpp"
 #include "pm/video/frame.hpp"
 #include "pm/video/frame_source.hpp"
+#if defined(FEATURE_VIDEO) && FEATURE_VIDEO
+#include "pm/video/screen.hpp"
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -44,6 +47,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -125,6 +129,118 @@ int clamp_idle_timeout(int seconds)
     return seconds;
 }
 
+std::string live_memory_session_id(const Request& request)
+{
+    if (!request.agent_session_id.empty())
+        return media::llm::agent::session_get_or_create(request.agent_session_id);
+    if (!request.chat_session_id.empty())
+        return media::llm::agent::session_get_or_create(request.chat_session_id);
+    return media::llm::agent::session_create();
+}
+
+std::string live_utf8_from_wide(const std::wstring& text)
+{
+    if (text.empty())
+        return {};
+    const int n = ::WideCharToMultiByte(
+        CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+        nullptr, 0, nullptr, nullptr);
+    if (n <= 0)
+        return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    ::WideCharToMultiByte(
+        CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+        out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::string live_process_basename(DWORD pid)
+{
+    if (pid == 0)
+        return {};
+    HANDLE proc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc)
+        return {};
+    wchar_t path[MAX_PATH] = {};
+    DWORD n = static_cast<DWORD>(std::size(path));
+    const BOOL ok = ::QueryFullProcessImageNameW(proc, 0, path, &n);
+    ::CloseHandle(proc);
+    if (!ok || n == 0)
+        return {};
+    std::wstring wide(path, n);
+    const auto slash = wide.find_last_of(L"\\/");
+    if (slash != std::wstring::npos)
+        wide.erase(0, slash + 1);
+    return live_utf8_from_wide(wide);
+}
+
+bool live_is_tab_spec(const std::string& spec)
+{
+    return spec == "chrome:tab" || spec == "tab:current";
+}
+
+media::llm::agent::LiveShareHint resolve_live_share_hint(const std::string& spec, bool sharing)
+{
+    media::llm::agent::LiveShareHint hint;
+    if (spec.empty())
+        return hint;
+    hint.spec = spec;
+    hint.sharing = sharing;
+    if (live_is_tab_spec(spec)) {
+        hint.kind = "tab";
+        hint.title = "Chrome tab";
+        return hint;
+    }
+    if (spec.rfind("screen", 0) != 0) {
+        hint.kind = "camera";
+        hint.title = spec;
+        return hint;
+    }
+#if defined(FEATURE_VIDEO) && FEATURE_VIDEO
+    pm::video::ScreenSpec parsed;
+    if (pm::video::parse_screen_spec(spec, parsed)) {
+        if (parsed.has_rrect && parsed.rr_w > 0 && parsed.rr_h > 0) {
+            hint.has_region = true;
+            hint.region_x = parsed.rr_l;
+            hint.region_y = parsed.rr_t;
+            hint.region_w = parsed.rr_w;
+            hint.region_h = parsed.rr_h;
+        }
+        HWND hwnd = pm::video::resolve_screen_window(parsed);
+        if (!hwnd && parsed.hwnd != 0)
+            hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(parsed.hwnd));
+        if (hwnd && ::IsWindow(hwnd)) {
+            if (HWND root = ::GetAncestor(hwnd, GA_ROOT))
+                hwnd = root;
+            hint.kind = "window";
+            hint.hwnd = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(hwnd));
+            DWORD pid = 0;
+            ::GetWindowThreadProcessId(hwnd, &pid);
+            hint.pid = pid;
+            hint.process = live_process_basename(pid);
+            wchar_t title[512] = {};
+            ::GetWindowTextW(hwnd, title, static_cast<int>(std::size(title)));
+            hint.title = live_utf8_from_wide(title);
+            if (hint.title.empty() && !parsed.wintitle_glob.empty())
+                hint.title = parsed.wintitle_glob;
+            return hint;
+        }
+        if (parsed.hwnd != 0 || !parsed.wintitle_glob.empty()) {
+            hint.kind = "window";
+            hint.hwnd = parsed.hwnd;
+            hint.title = parsed.wintitle_glob;
+            return hint;
+        }
+        hint.kind = "screen";
+        hint.title = "screen:" + std::to_string(parsed.monitor_idx);
+        return hint;
+    }
+#endif
+    hint.kind = "screen";
+    hint.title = spec;
+    return hint;
+}
+
 // Host Live sessions cannot link RealtimeAgentBridge: that class lives in
 // tanit-chat-plugin, and the host looks the add-on up with FindComponent.
 // Delegation uses the same run_turn thunk the rest of the host already calls.
@@ -135,10 +251,20 @@ public:
     LiveBrain(const Request& request, SendResult send)
         : request_(request)
         , send_(std::move(send))
-        , session_id_(request.chat_session_id.empty()
-              ? media::llm::agent::session_create()
-              : media::llm::agent::session_get_or_create(request.chat_session_id))
+        , session_id_(live_memory_session_id(request))
     {
+        if (request.video_on && !request.video_input.empty())
+            start_hint_ = resolve_live_share_hint(request.video_input, true);
+        current_hint_ = start_hint_;
+    }
+
+    void set_share(const std::string& spec, bool on)
+    {
+        auto hint = resolve_live_share_hint(spec, on && !spec.empty());
+        std::lock_guard<std::mutex> lock(share_mu_);
+        current_hint_ = hint;
+        if (start_hint_.empty() && hint.sharing)
+            start_hint_ = hint;
     }
 
     ~LiveBrain() { stop(); }
@@ -271,6 +397,11 @@ private:
             turn.task_id = sid;
             turn.cancel_signal = cancel;
             turn.voice_request = true;
+            {
+                std::lock_guard<std::mutex> lock(share_mu_);
+                turn.live_start_hint = start_hint_;
+                turn.live_share_hint = current_hint_;
+            }
             turn.source_log_session_id = sid;
             turn.source_log_id = call_id;
             if (request_.launch_resolved_ok)
@@ -288,6 +419,8 @@ private:
             }
             media::llm::agent::session_load(sid, turn.memory_state, turn.recent_events, 20);
             logger::debug("gpt-live brain session=" + sid);
+            if (request_.on_agent_started)
+                request_.on_agent_started(call_id, turn.user_prompt);
 
             nlohmann::json log_events = nlohmann::json::array();
             media::llm::agent::EventCallback on_event =
@@ -295,6 +428,8 @@ private:
                     if (stopping_.load() || (cancel && cancel->load()))
                         return false;
                     media::llm::agent::append_agent_log_event(log_events, e);
+                    if (request_.on_agent_event)
+                        request_.on_agent_event(e);
                     return !(stopping_.load() || (cancel && cancel->load()));
                 };
             media::cli::ScopedIgnoreGlobalCancel ignore_global_cancel;
@@ -327,6 +462,7 @@ private:
             log_opts.source = "gpt_live";
             log_opts.run_id = call_id;
             log_opts.agent_session_id = sid;
+            log_opts.chat_session_id = request_.chat_session_id;
             log_opts.runner = (external_runner && media::llm::agent::agent_runner_kind_enabled(*external_runner))
                 ? media::llm::agent::agent_runner_kind_name(*external_runner)
                 : "native";
@@ -376,6 +512,14 @@ private:
             } catch (...) {
             }
         }
+        if (request_.on_agent_done) {
+            const std::string status = out.value("status", std::string{});
+            const bool ok = status == "completed";
+            std::string err;
+            if (!ok)
+                err = out.value("error", out.value("note", status));
+            request_.on_agent_done(call_id, ok, err);
+        }
         notify_done();
         std::string next_id;
         std::string next_goal;
@@ -410,6 +554,9 @@ private:
     std::condition_variable done_cv_;
     std::mutex worker_mu_;
     std::thread worker_;
+    std::mutex share_mu_;
+    media::llm::agent::LiveShareHint start_hint_;
+    media::llm::agent::LiveShareHint current_hint_;
 };
 
 std::string marker_code;
@@ -494,6 +641,25 @@ bool is_command_file(const std::filesystem::path& path)
 std::atomic<bool> g_local_stop{false};
 std::string g_call_id;
 std::mutex g_call_mu;
+std::mutex g_live_brain_mu;
+std::weak_ptr<LiveBrain> g_live_brain;
+
+void bind_live_brain(const std::shared_ptr<LiveBrain>& brain)
+{
+    std::lock_guard lock(g_live_brain_mu);
+    g_live_brain = brain;
+}
+
+void cancel_live_brain()
+{
+    std::shared_ptr<LiveBrain> brain;
+    {
+        std::lock_guard lock(g_live_brain_mu);
+        brain = g_live_brain.lock();
+    }
+    if (brain)
+        brain->cancel();
+}
 HANDLE g_live_mutex = nullptr;
 std::atomic<std::uint64_t> g_share_ids{1};
 
@@ -1376,7 +1542,7 @@ private:
 
 bool is_tab_spec(const std::string& spec)
 {
-    return spec == "chrome:tab" || spec == "tab:current";
+    return live_is_tab_spec(spec);
 }
 
 } // namespace
@@ -1493,9 +1659,16 @@ int request_mute(const std::string& state, std::string& err)
 int request_stop(std::string& err)
 {
     g_local_stop.store(true);
+    cancel_live_brain();
     if (!enqueue_command({{"cmd", "stop"}}, err))
         return 1;
     std::cout << "llm agent --live-stop: signal sent\n";
+    return 0;
+}
+
+int request_cancel_brain()
+{
+    cancel_live_brain();
     return 0;
 }
 
@@ -1812,7 +1985,17 @@ int run(const Request& request, std::string& err)
     auto events = peer->createDataChannel("oai-events");
     std::string assistant;
     std::string user_said;
+    std::string user_turn;
+    bool assistant_open = false;
     std::mutex transcript_mu;
+    std::atomic<std::int64_t> user_delta_ms{0};
+    std::atomic<std::int64_t> asst_delta_ms{0};
+    std::atomic<std::int64_t> user_finish_due_ms{0};
+    auto live_now_ms = []() -> std::int64_t {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
     std::mutex event_mu;
     std::atomic<int> event_seq{0};
     std::atomic<bool> saw_marker{false};
@@ -1873,6 +2056,31 @@ int run(const Request& request, std::string& err)
         else
             assistant = clip_tail(assistant + bit, k_transcript_keep);
     };
+    auto emit_transcript = [&](TranscriptEvent kind, const std::string& text) {
+        if (request.on_transcript)
+            request.on_transcript(kind, text);
+    };
+    auto finish_user_turn = [&]() {
+        user_finish_due_ms.store(0);
+        std::string text;
+        {
+            std::lock_guard<std::mutex> lock(transcript_mu);
+            text.swap(user_turn);
+        }
+        if (text.empty())
+            return;
+        std::cout << "\n[you] " << text << "\n" << std::flush;
+        emit_transcript(TranscriptEvent::UserDone, text);
+    };
+    auto finish_assistant_turn = [&]() {
+        {
+            std::lock_guard<std::mutex> lock(transcript_mu);
+            if (!assistant_open)
+                return;
+            assistant_open = false;
+        }
+        emit_transcript(TranscriptEvent::AssistantDone, {});
+    };
     if (!request.brain.api_key.empty()) {
         brain = std::make_shared<LiveBrain>(
             request,
@@ -1896,6 +2104,8 @@ int run(const Request& request, std::string& err)
                     {"content", clip_append(std::move(spoken))},
                 });
             });
+        brain->set_share(video_on ? video_input : std::string{}, video_on);
+        bind_live_brain(brain);
         logger::debug("gpt-live brain ready");
     } else {
         logger::debug("gpt-live brain skipped: no text agent key");
@@ -1920,9 +2130,20 @@ int run(const Request& request, std::string& err)
         if (type == "session.paused")
             std::cout << "\n[live] session.paused\n" << std::flush;
         if (type == "session.input_transcript.delta" && event.contains("delta") && event["delta"].is_string()) {
-            std::lock_guard<std::mutex> lock(transcript_mu);
-            append_transcript("User", event["delta"].get<std::string>());
+            std::string pending;
+            {
+                std::lock_guard<std::mutex> lock(transcript_mu);
+                const auto bit = event["delta"].get<std::string>();
+                append_transcript("User", bit);
+                user_turn += bit;
+                pending = user_turn;
+            }
+            emit_transcript(TranscriptEvent::UserDelta, pending);
+            user_delta_ms.store(live_now_ms());
+            user_finish_due_ms.store(0);
         }
+        if (type == "session.input_transcript.done" || type == "session.input_audio.speech_stopped")
+            user_finish_due_ms.store(live_now_ms() + 400);
         if (type == "session.delegation.created") {
             const auto delegation = event.value("delegation", nlohmann::json::object());
             const std::string id = delegation.value("id", std::string{});
@@ -1968,8 +2189,20 @@ int run(const Request& request, std::string& err)
         }
         note_event(event, assistant_copy, saw_marker, remote_closed, usage_seconds, closed_reason);
         if (type == "session.output_transcript.delta" && event.contains("delta") && event["delta"].is_string()) {
-            std::lock_guard<std::mutex> lock(transcript_mu);
-            append_transcript("Assistant", event["delta"].get<std::string>());
+            const auto bit = event["delta"].get<std::string>();
+            {
+                std::lock_guard<std::mutex> lock(transcript_mu);
+                append_transcript("Assistant", bit);
+                assistant_open = true;
+            }
+            asst_delta_ms.store(live_now_ms());
+            emit_transcript(TranscriptEvent::AssistantDelta, bit);
+        }
+        if (type == "session.output_transcript.done")
+            finish_assistant_turn();
+        if (type == "session.closed") {
+            finish_user_turn();
+            finish_assistant_turn();
         }
     });
 
@@ -2196,6 +2429,8 @@ int run(const Request& request, std::string& err)
                 video_on = true;
             }
         }
+        if (brain)
+            brain->set_share(video_on ? video_input : std::string{}, video_on);
     }
 
     bool published_connected = false;
@@ -2255,6 +2490,8 @@ int run(const Request& request, std::string& err)
                     }
                     share_dirty.store(true);
                 }
+                if (brain)
+                    brain->set_share(video_on ? video_input : std::string{}, video_on);
                 publish(video_on ? "on" : "off");
             }
         }
@@ -2374,8 +2611,32 @@ int run(const Request& request, std::string& err)
             announced_marker = true;
             std::cout << "\n[live] marker matched\n" << std::flush;
         }
+        const auto now_ms = live_now_ms();
+        const auto user_due = user_finish_due_ms.load();
+        if (user_due > 0 && now_ms >= user_due) {
+            finish_user_turn();
+        } else {
+            bool user_open = false;
+            {
+                std::lock_guard<std::mutex> lock(transcript_mu);
+                user_open = !user_turn.empty();
+            }
+            const auto last_user = user_delta_ms.load();
+            if (user_open && last_user > 0 && now_ms - last_user >= 900)
+                finish_user_turn();
+        }
+        bool asst_open = false;
+        {
+            std::lock_guard<std::mutex> lock(transcript_mu);
+            asst_open = assistant_open;
+        }
+        const auto last_asst = asst_delta_ms.load();
+        if (asst_open && last_asst > 0 && now_ms - last_asst >= 1200)
+            finish_assistant_turn();
         ::Sleep(5);
     }
+    finish_user_turn();
+    finish_assistant_turn();
 
     {
         std::lock_guard lock(brain_mu);
@@ -2383,6 +2644,7 @@ int run(const Request& request, std::string& err)
             brain->stop();
             brain.reset();
         }
+        bind_live_brain({});
     }
     retire_video();
     audio.stop();
@@ -2479,6 +2741,10 @@ int request_stop(std::string& err)
 {
     err = "GPT-Live requires FEATURE_GPT_LIVE on Windows";
     return 1;
+}
+int request_cancel_brain()
+{
+    return 0;
 }
 int print_status(bool, std::string& err)
 {

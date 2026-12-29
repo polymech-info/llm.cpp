@@ -33,6 +33,7 @@
 #include <nlohmann/json.hpp>
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -72,6 +73,28 @@ enum class TurnMode : uint8_t {
     FollowUp,     // continuation; context-first; terse; references prior turn
 };
 
+/// Live share snapshot. Rendered as a hint. Tools must not treat it as a
+/// hard target: the user may ask about something else.
+struct LiveShareHint {
+    std::string   kind;     // window, screen, camera, tab
+    std::string   spec;
+    std::string   title;
+    std::string   process;
+    std::uint64_t hwnd = 0;
+    std::uint32_t pid = 0;
+    bool          has_region = false;
+    int           region_x = 0;
+    int           region_y = 0;
+    int           region_w = 0;
+    int           region_h = 0;
+    bool          sharing = false;
+
+    [[nodiscard]] bool empty() const noexcept
+    {
+        return spec.empty() && kind.empty() && title.empty() && hwnd == 0;
+    }
+};
+
 // One human chat turn: a prompt, plus the user's current selection /
 // open viewer files / folder context that the agent should treat as
 // implicit input when the prompt says "these files" / "this folder" / etc.
@@ -97,6 +120,10 @@ struct Turn {
     std::vector<std::string> selection;     // explorer-selected files (may be empty)
     std::vector<std::string> open_files;    // files open in viewer tabs (may be empty)
     std::string              folder_hint;   // current Explorer folder ("" when N/A)
+    /// Pick that opened this Live session. Hint only.
+    LiveShareHint            live_start_hint;
+    /// Share that is active on this delegated turn. Hint only.
+    LiveShareHint            live_share_hint;
     /// Rendered as ${CONNECTION_CONTEXT} in host-specific prompts. Describes
     /// where tools execute (for example phone-local vs paired desktop LAN).
     std::string              connection_context;

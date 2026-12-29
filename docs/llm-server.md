@@ -286,7 +286,7 @@ Today: `tools[]` is ignored (compat). When this surface is productized, **reject
 | POST | `/v1/live/video` | Body `{ video, input? }` |
 | POST | `/v1/live/frame` | Body `{ image }` JPEG for `chrome:tab` |
 | GET | `/v1/live/status` | GPT-Live status |
-| GET | `/v1/live/events` | SSE `{ method, args }` for `liveReady`, `liveState`, `liveError`, `liveDone` |
+| GET | `/v1/live/events` | SSE `{ method, args }` for `liveReady`, `liveState`, `liveUserTranscript`, `liveTranscriptDelta`, `liveResponseDone`, `liveError`, `liveDone` |
 | POST | `/v1/llm/path-tools/call` | Body `{ name, arguments }`. Direct path-tool execute. Requires `tools` for paired devices; `files` is not sufficient. 400 without `name` |
 | GET | `/v1/vfs/mounts` | Folder bookmarks with `share`. Each row is `vfs://desktop/<name>` |
 | GET | `/v1/vfs/resolve` | Query `path` (absolute). `{ ok, item:{ path, shared, uri?, mount?, rel? } }` |

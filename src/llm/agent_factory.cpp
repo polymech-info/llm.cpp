@@ -1447,6 +1447,14 @@ Result Agent::run(const Turn&             turn,
     };
     repair_string(working.user_prompt);
     repair_string(working.folder_hint);
+    repair_string(working.live_start_hint.kind);
+    repair_string(working.live_start_hint.spec);
+    repair_string(working.live_start_hint.title);
+    repair_string(working.live_start_hint.process);
+    repair_string(working.live_share_hint.kind);
+    repair_string(working.live_share_hint.spec);
+    repair_string(working.live_share_hint.title);
+    repair_string(working.live_share_hint.process);
     repair_string(working.system_extra);
     repair_string(working.workflow_id);
     repair_string(working.workflow_inject);

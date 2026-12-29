@@ -953,6 +953,65 @@ constexpr std::array<ToolRule, 4> k_tool_rules{{
      "  - To remove a file, call **file_delete**. Directories are refused.\n"},
 }};
 
+void append_one_live_share_fields(std::ostringstream& s, const LiveShareHint& hint)
+{
+    const std::string kind = clip_field(hint.kind, 24);
+    if (!kind.empty())
+        s << "- source: " << kind << "\n";
+    const std::string title = clip_field(hint.title, 160);
+    if (!title.empty())
+        s << "- title: " << title << "\n";
+    if (hint.hwnd != 0)
+        s << "- hwnd: " << hint.hwnd << "\n";
+    if (hint.pid != 0)
+        s << "- pid: " << hint.pid << "\n";
+    const std::string process = clip_field(hint.process, 80);
+    if (!process.empty())
+        s << "- process: " << process << "\n";
+    if (hint.has_region && hint.region_w > 0 && hint.region_h > 0) {
+        s << "- region: " << hint.region_x << "," << hint.region_y
+          << " " << hint.region_w << "x" << hint.region_h << "\n";
+    }
+    const std::string spec = locator_field(hint.spec, 240);
+    if (!spec.empty())
+        s << "- spec: " << spec << "\n";
+}
+
+bool same_live_share(const LiveShareHint& a, const LiveShareHint& b)
+{
+    return a.spec == b.spec && a.hwnd == b.hwnd && a.kind == b.kind
+        && a.has_region == b.has_region
+        && a.region_x == b.region_x && a.region_y == b.region_y
+        && a.region_w == b.region_w && a.region_h == b.region_h;
+}
+
+void append_live_share_hint(std::ostringstream& s, const Turn& turn)
+{
+    const bool have_start = !turn.live_start_hint.empty();
+    const bool have_share = !turn.live_share_hint.empty();
+    if (!have_start && !have_share)
+        return;
+
+    s << "\n## Live start hint\n"
+         "This is a hint only. Follow the user's current request. "
+         "They may want something else.\n";
+    if (have_start) {
+        s << "This Live session started with this pick:\n";
+        append_one_live_share_fields(s, turn.live_start_hint);
+    }
+    if (have_share && turn.live_share_hint.sharing
+        && (!have_start || !same_live_share(turn.live_start_hint, turn.live_share_hint))) {
+        s << "Current share:\n";
+        append_one_live_share_fields(s, turn.live_share_hint);
+    } else if (have_start && !turn.live_share_hint.sharing) {
+        s << "Video sharing is off now. The start pick remains a hint.\n";
+    } else if (!have_start && have_share && turn.live_share_hint.sharing) {
+        s << "Live is currently sharing:\n";
+        append_one_live_share_fields(s, turn.live_share_hint);
+    }
+    s << "\n";
+}
+
 void append_agent_tooling_and_context(std::ostringstream& s,
                                       const Turn&         turn,
                                       const nlohmann::json& tools,
@@ -982,6 +1041,7 @@ void append_agent_tooling_and_context(std::ostringstream& s,
         } else {
             s << "The user has no active selection and no current folder.\n";
         }
+        append_live_share_hint(s, turn);
         s << "\n## Guidelines:\n"
              "  - If the task requires local files, images, shell commands, memory, scheduling, or app control, "
              "say that tool access is disabled for this run.\n";
@@ -1046,6 +1106,8 @@ void append_agent_tooling_and_context(std::ostringstream& s,
                  "If the user refers to files without naming them, ask which folder or files to work on.\n\n";
         }
     }
+
+    append_live_share_hint(s, turn);
 
     // Hard rules only — gated on the tools actually seeded for this turn.
     s << "## Guidelines:\n"

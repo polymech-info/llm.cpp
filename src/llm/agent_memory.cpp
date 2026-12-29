@@ -724,6 +724,8 @@ bool session_delete(const std::string& session_id) {
             fs::remove(entry.path(), ec);
         }
     }
+    lk.unlock();
+    (void)media::llm::chat_sessions::remove_agent_run_logs(fid);
     return true;
 }
 

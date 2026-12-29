@@ -64,6 +64,9 @@ std::string lookup_agent_task_id(const std::string& chat_session_id);
 bool store_agent_task_id(const std::string& chat_session_id, const std::string& agent_task_id, std::string& err);
 bool store_agent_log_path(const std::string& chat_session_id, const std::string& agent_log_path, std::string& err);
 DeleteResult remove(const std::string& id, std::string& err);
+/// Delete on-disk agent run logs (`agent.json` / `agent-*.json`) owned by this
+/// session id, then remove the logging folder when it is empty.
+int remove_agent_run_logs(const std::string& session_id);
 
 bool load_session_memory_document(const std::string& session_id,
                                   nlohmann::json& out_document,

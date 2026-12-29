@@ -131,9 +131,8 @@ std::string rewrite_spoken(const std::string& page, const std::string& prompt,
         provider.api_key = chat.api_key;
         provider.base_url = chat.base_url;
         provider.timeout_ms = chat.timeout_ms > 0 ? chat.timeout_ms : 60'000;
-        if (provider.api_key.empty() || provider.base_url.empty())
-            media::runtime_settings::merge_provider_credentials(
-                provider.router, false, provider.api_key, provider.base_url);
+        media::runtime_settings::merge_provider_credentials(
+            provider.router, false, provider.api_key, provider.base_url);
     }
     provider.max_iterations = 0;
     if (provider.router.empty() || provider.model.empty()) {

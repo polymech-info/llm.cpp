@@ -431,10 +431,36 @@ bool remove_agent_log_file(const std::filesystem::path& path, bool prune_empty_p
     if (removed && prune_empty_parent) {
         ec.clear();
         const std::filesystem::path parent = path.parent_path();
-        if (!parent.empty() && path_is_under_agent_sessions(parent))
+        std::error_code path_ec;
+        const std::filesystem::path base =
+            std::filesystem::absolute(agent::session_store_dir(), path_ec).lexically_normal();
+        const std::filesystem::path parent_abs =
+            std::filesystem::absolute(parent, path_ec).lexically_normal();
+        if (!parent.empty() && parent_abs != base && path_is_under_agent_sessions(parent))
             std::filesystem::remove(parent, ec); // Only succeeds when the directory is empty.
     }
     return removed;
+}
+
+std::string json_object_string(const nlohmann::json& j, const char* object_key, const char* field)
+{
+    if (!j.is_object() || !j.contains(object_key) || !j[object_key].is_object())
+        return {};
+    return j[object_key].value(field, std::string{});
+}
+
+bool agent_log_belongs_to_session(const nlohmann::json& j, const std::string& session_id)
+{
+    if (session_id.empty() || !j.is_object())
+        return false;
+    return json_object_string(j, "agent", "session_id") == session_id
+        || json_object_string(j, "agent", "chat_session_id") == session_id
+        || json_object_string(j, "cli", "session_id") == session_id;
+}
+
+bool is_agent_run_log_filename(const std::string& name)
+{
+    return name == "agent.json" || name.rfind("agent-", 0) == 0;
 }
 
 int remove_agent_logs_for_task_id(const std::string& agent_task_id)
@@ -444,26 +470,155 @@ int remove_agent_logs_for_task_id(const std::string& agent_task_id)
     std::error_code ec;
     const auto base = agent::session_store_dir();
     if (!std::filesystem::is_directory(base, ec) || ec) return 0;
+    std::vector<std::filesystem::path> victims;
     for (std::filesystem::recursive_directory_iterator it(base, ec), end; it != end && !ec; it.increment(ec)) {
+        if (it->is_directory(ec)) {
+            const std::string dir_name = media::path::path_to_utf8(it->path().filename());
+            if (dir_name == "resources" || dir_name == "chat-web")
+                it.disable_recursion_pending();
+            continue;
+        }
         const std::filesystem::path path = it->path();
         if (!it->is_regular_file(ec) || path.extension() != ".json")
             continue;
         const std::string name = media::path::path_to_utf8(path.filename());
-        if (name.rfind("agent-", 0) != 0)
+        if (!is_agent_run_log_filename(name))
             continue;
         try {
             std::ifstream f(path, std::ios::in | std::ios::binary);
             if (!f) continue;
             nlohmann::json j = media::json::try_parse(f);
             if (j.is_discarded()) continue;
-            const std::string sid = j.value("agent", nlohmann::json::object())
-                                      .value("session_id", std::string{});
-            if (sid == agent_task_id && remove_agent_log_file(path, false))
-                ++removed;
+            if (agent_log_belongs_to_session(j, agent_task_id))
+                victims.push_back(path);
         } catch (...) {
         }
     }
+    for (const auto& path : victims) {
+        if (remove_agent_log_file(path, true))
+            ++removed;
+    }
     return removed;
+}
+
+void collect_session_ids_from_agent_log(const nlohmann::json& j,
+                                       const std::string& chat_session_id,
+                                       std::set<std::string>& out)
+{
+    if (!agent_log_belongs_to_session(j, chat_session_id))
+        return;
+    const std::string agent_sid = json_object_string(j, "agent", "session_id");
+    const std::string cli_sid = json_object_string(j, "cli", "session_id");
+    if (!agent_sid.empty())
+        out.insert(agent_sid);
+    if (!cli_sid.empty())
+        out.insert(cli_sid);
+}
+
+void collect_related_session_ids_from_disk(const std::string& chat_session_id,
+                                           std::set<std::string>& out)
+{
+    if (chat_session_id.empty())
+        return;
+    std::error_code ec;
+    const auto base = agent::session_store_dir();
+    if (!std::filesystem::is_directory(base, ec) || ec)
+        return;
+    for (std::filesystem::recursive_directory_iterator it(base, ec), end; it != end && !ec; it.increment(ec)) {
+        if (it->is_directory(ec)) {
+            const std::string dir_name = media::path::path_to_utf8(it->path().filename());
+            if (dir_name == "resources" || dir_name == "chat-web")
+                it.disable_recursion_pending();
+            continue;
+        }
+        const std::filesystem::path path = it->path();
+        if (!it->is_regular_file(ec) || path.extension() != ".json")
+            continue;
+        const std::string name = media::path::path_to_utf8(path.filename());
+        if (!is_agent_run_log_filename(name))
+            continue;
+        try {
+            std::ifstream f(path, std::ios::in | std::ios::binary);
+            if (!f) continue;
+            nlohmann::json j = media::json::try_parse(f);
+            if (!j.is_discarded())
+                collect_session_ids_from_agent_log(j, chat_session_id, out);
+        } catch (...) {
+        }
+    }
+}
+
+void collect_related_session_ids_from_secure_logs(const std::string& chat_session_id,
+                                                  std::set<std::string>& out)
+{
+    if (chat_session_id.empty() || !using_secure_storage())
+        return;
+#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
+    const StoreOptions options = active_options();
+    const auto docs = pm::storage::list_documents(secure_paths(options));
+    if (!docs.ok)
+        return;
+    const std::string prefix = "pm://session-log/";
+    for (const auto& meta : docs.items) {
+        if (meta.uri.rfind(prefix, 0) != 0)
+            continue;
+        const std::string rest = meta.uri.substr(prefix.size());
+        const auto split = rest.find("__");
+        if (split == std::string::npos || split == 0 || split + 2 >= rest.size())
+            continue;
+        const std::string owner_id = rest.substr(0, split);
+        const std::string log_id = rest.substr(split + 2);
+        nlohmann::json document;
+        bool found = false;
+        std::string err;
+        if (!load_session_log_document(owner_id, log_id, document, found, err) || !found)
+            continue;
+        if (owner_id == chat_session_id || agent_log_belongs_to_session(document, chat_session_id)) {
+            out.insert(owner_id);
+            collect_session_ids_from_agent_log(document, chat_session_id, out);
+            const std::string agent_sid = json_object_string(document, "agent", "session_id");
+            if (!agent_sid.empty())
+                out.insert(agent_sid);
+        }
+    }
+#else
+    (void)out;
+#endif
+}
+
+std::set<std::string> collect_related_session_ids(const std::string& chat_session_id,
+                                                 const std::string& agent_task_id)
+{
+    std::set<std::string> out;
+    if (!chat_session_id.empty())
+        out.insert(chat_session_id);
+    if (!agent_task_id.empty())
+        out.insert(agent_task_id);
+    collect_related_session_ids_from_disk(chat_session_id, out);
+    collect_related_session_ids_from_secure_logs(chat_session_id, out);
+    return out;
+}
+
+void remove_session_prefix_files(const std::string& session_id)
+{
+    const std::string fid = agent::sanitize_session_id(session_id);
+    if (fid.empty())
+        return;
+    const auto dir = agent::session_store_dir();
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec) || ec)
+        return;
+    const std::string prefix = fid + ".";
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec)
+            break;
+        if (!entry.is_regular_file(ec))
+            continue;
+        const std::string name = media::path::path_to_utf8(entry.path().filename());
+        if (name.rfind(prefix, 0) != 0)
+            continue;
+        std::filesystem::remove(entry.path(), ec);
+    }
 }
 
 nlohmann::json entries_from_agent_session_file(const std::string& session_id,
@@ -788,6 +943,8 @@ DeleteResult remove(const std::string& id, std::string& err)
         result.agent_task_id = session.value("agent_task_id", std::string{});
         agent_log_paths = collect_agent_log_paths(session);
     }
+    const std::set<std::string> related_ids =
+        collect_related_session_ids(id, result.agent_task_id);
     std::error_code ec;
     const StoreOptions options = active_options();
     if (secure_backend_requested(options)) {
@@ -800,10 +957,20 @@ DeleteResult remove(const std::string& id, std::string& err)
         err = "secure session storage is not compiled in";
 #endif
     } else {
-        result.removed = std::filesystem::remove(session_path(id), ec);
-        if (ec) err = ec.message();
+        const auto path = session_path(id);
+        result.removed = std::filesystem::remove(path, ec);
+        if (!result.removed && !std::filesystem::exists(path)) {
+            result.removed = true;
+            ec.clear();
+        } else if (ec) {
+            err = ec.message();
+        }
     }
-    if (!err.empty() || !result.removed)
+    // A missing transcript still leaves memory, logs, and run folders behind.
+    // Keep cleaning those even when the visible session document is already gone.
+    if (!result.removed && err.empty() && secure_backend_requested(options))
+        result.removed = true;
+    if (!err.empty())
         return result;
 
     for (const auto& path : agent_log_paths) {
@@ -812,10 +979,22 @@ DeleteResult remove(const std::string& id, std::string& err)
         if (remove_agent_log_file(path))
             ++result.agent_logs_removed;
     }
-    if (!result.agent_task_id.empty()) {
-        result.agent_session_removed = agent::session_delete(result.agent_task_id);
-        result.agent_logs_removed += remove_agent_logs_for_task_id(result.agent_task_id);
+
+    for (const auto& related_id : related_ids) {
+        std::string sidecar_err;
+        if (!delete_session_sidecars(related_id, sidecar_err) && err.empty())
+            err = sidecar_err;
+        remove_session_prefix_files(related_id);
+        result.agent_logs_removed += remove_agent_logs_for_task_id(related_id);
+        if (related_id != id) {
+            if (agent::session_delete(related_id))
+                result.agent_session_removed = true;
+        } else {
+            result.agent_session_removed = true;
+        }
     }
+    if (!result.agent_task_id.empty())
+        result.agent_session_removed = true;
     return result;
 }
 
@@ -1218,6 +1397,11 @@ bool seed_from_agent_session(const std::string& session_id,
     session["updatedAt"] = now;
     session["entries"] = std::move(entries);
     return save(session, err);
+}
+
+int remove_agent_run_logs(const std::string& session_id)
+{
+    return remove_agent_logs_for_task_id(session_id);
 }
 
 nlohmann::json query_store(std::string& err)

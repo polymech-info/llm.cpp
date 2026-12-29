@@ -169,6 +169,9 @@ void append_agent_tooling_and_context(std::ostringstream& s,
                                       const nlohmann::json& tools,
                                       ContextSections sections = {});
 
+/// Live start / current share, worded as a hint. Empty when the turn has none.
+void append_live_share_hint(std::ostringstream& s, const Turn& turn);
+
 // ── Shared session-memory rendering ───────────────────────────────────────────
 //
 // Used by both the main-agent system prompt builder (`agent_context.cpp`)
