@@ -1,29 +1,79 @@
 # Tanit | Local chat storage and end-to-end encrypted sync
 
-Engineering handover · 29 December 2026 · Proposed design for Android, Windows and the account service
+Engineering handover · 30 December 2026 · Package architecture and phased plan for `database.cpp`, `encryption.cpp`, `vfs.cpp`, desktop, Android and the account service
 
 **Goal** — A user can start a conversation offline on the desktop, continue on a phone and recover it on a replacement device. The operator of the sync service cannot decrypt the stored content, even with access to PostgreSQL, object storage and backups.
 
 **First milestone** — Round-trip one conversation with a tool call and an artifact reference between two approved devices. Demonstrate that retries produce one copy, local context eviction leaves history intact and an account password reset alone cannot unlock the conversation.
 
+**Delivery posture** — Build and verify the portable primitives, schemas, wire formats, and failure modes at the **package level** (`packages/database.cpp`, `packages/encryption.cpp`, `packages/vfs.cpp`) with standalone CLIs and `npm test` suites **before** touching `packages/llm.cpp`, Tanit desktop, Android, or the account service.
+
 ## 1. Assignment for the implementing agent
 
-Inspect the current repositories before choosing interfaces. This document draws on design discussions. No source tree, server deployment or production keys were inspected. All schema names and routes below are proposals. Preserve existing public contracts where practical.
-
-**Complete this table in the project handover.** Replace each open entry with repository-relative paths, symbols, a short finding and the resulting decision. Record the inspected commit for each repository. If a component is absent or inaccessible, identify the owner or missing dependency and keep the affected feature disabled. Use synthetic fixtures only.
+Verify all remaining `OPEN` entries against the repositories before touching host code. Entries marked `VERIFIED` below were inspected on 30 December 2026; entries marked `OPEN` remain to be traced before host integration (Phase H1+). Preserve existing public contracts where practical. Use synthetic fixtures only.
 
 | Area | Trace or verify | Evidence and decision |
 |---|---|---|
-| Session persistence | Follow one completed turn from Android UI through JNI and native code, then repeat on desktop. Find file formats, sidecars, ID allocation, streaming checkpoints and concurrent writers. | OPEN |
-| Agent and context | Locate turn assembly, tool call/result matching, memory reduction, summaries, artifact extraction, replay and provider-specific payloads. Identify fields needed for faithful continuation. | OPEN |
-| SQLite | Identify actual linked versions per target, JSON availability, database location, connection ownership, migration runner and threading model. | OPEN |
-| Identity and pairing | Trace the existing LAN pairing flow, pinned device identity, user verification, key storage and device removal. Check references to PME2, Ed25519 and libsodium against source. | OPEN |
-| Account service | Identify stable account subject, profile boundary, authorization middleware, account switching, PostgreSQL migrations, role privileges and deletion lifecycle. | OPEN |
-| Transfer and storage | Inspect existing sync journal, VFS, cloud home, resumable uploads and URL generation. Verify whether paths, hashes or previews reach the server. | OPEN |
-| AI and diagnostics | Trace direct provider, proxy, remote agent, telemetry, crash reporting, HTTP logging, device backup and export paths. | OPEN |
-| Build and tests | Record exact native, Android and server build/test commands, CI targets and fixture locations. | OPEN |
+| Session persistence | Follow one completed turn from Android UI through JNI and native code, then repeat on desktop. Find file formats, sidecars, ID allocation, streaming checkpoints and concurrent writers. | OPEN (noted: `CMakeLists.txt` references `PME1` encrypted `sessions.json` via libsodium secretbox + DPAPI; exact turn/sidecar writer flow still to trace before `llm.cpp` integration). |
+| Agent and context | Locate turn assembly, tool call/result matching, memory reduction, summaries, artifact extraction, replay and provider-specific payloads. Identify fields needed for faithful continuation. | OPEN (deferred until package-level phases P1–P4 pass). |
+| SQLite | Identify actual linked versions per target, JSON availability, database location, connection ownership, migration runner and threading model. | VERIFIED: No native C++ SQLite target exists in `CMakeLists.txt`, `src/`, or `packages/` (only Android Kotlin `RecordingSearch.kt` uses platform `SQLiteDatabase`). **Decision:** Own a pinned SQLite amalgamation (≥ 3.45, enabling UTF-8 JSON and JSONB benchmarking with identical behavior on Windows and Android NDK) inside the fresh `packages/database.cpp` package (`pm-database-lib`, `pm-database` CLI). |
+| Identity and pairing | Trace the existing LAN pairing flow, pinned device identity, user verification, key storage and device removal. Check references to PME2, Ed25519 and libsodium against source. | PARTIALLY VERIFIED: `packages/encryption.cpp` implements Ed25519 `Identity`, pinned 3-message `Handshake` (`PMEH` → `PME2/v1` XChaCha20-Poly1305), `pm::room::Broker` (`PairOffer`/`PairAccept`/`Fingerprint`), `FileOffer` (`PMFO`, cleartext manifest — unsuitable as-is for private sync manifests), and `PMD1/v1` datagrams; Windows-only so far (`SA-16` Linux/Android NDK open). Local key wrapping exists in `packages/commons.cpp/src/storage/secure_storage_win.cpp` (DPAPI + Windows Hello TPM + `MockWindowsHello`); `secure_storage_linux.cpp` is currently a plaintext pass-through and must fail closed for real vaults; `commons.cpp/src/security/backends/win/WinDpapiCrypto.cpp` is a stub. `packages/win32/` owns UIA/clipboard/shell, not DPAPI. Host LAN pairing in `packages/server.cpp` and Android Keystore still OPEN. |
+| Account service | Identify stable account subject, profile boundary, authorization middleware, account switching, PostgreSQL migrations, role privileges and deletion lifecycle. | OPEN (`packages/postgres` exists as a small static lib; live account service schema/RLS still to trace before Phase H3). |
+| Transfer and storage | Inspect existing sync journal, VFS, cloud home, resumable uploads and URL generation. Verify whether paths, hashes or previews reach the server. | PARTIALLY VERIFIED: `packages/vfs.cpp` (`pm-vfs-lib`, `pm-vfs-client`, `pm-vfs`) provides jailed mounts/binds, `open_read`, `write_stream`, `CommitGuard`, `operation_id`, and `pm::vfs::ops`. No pre/post encryption hook exists on `Store` yet. **Decision:** Add an opt-in pre/post byte/stream transform hook in `packages/vfs.cpp` (off by default; wired to `encryption.cpp` `secretstream` for encrypted blob staging/reads). Cloud home & resumable HTTP URLs still OPEN. |
+| AI and diagnostics | Trace direct provider, proxy, remote agent, telemetry, crash reporting, HTTP logging, device backup and export paths. | OPEN (deferred to host integration). |
+| Build and tests | Record exact native, Android and server build/test commands, CI targets and fixture locations. | PARTIALLY VERIFIED: PolyMech standalone packages use per-package `CMakeLists.txt`, `CMakePresets.json`, `scripts/cmake.mjs`, `scripts/ninja.mjs`, `package.json`, CLI11 + nlohmann JSON stdout (exit 0/1/2), and root `package.json` aliases (`build:cpp:<pkg>`, `test:pm-<pkg>`). `encryption.cpp` and `vfs.cpp` follow this contract; `database.cpp` currently has `.gitignore` and `LICENSE` only and will be scaffolded to match. |
 
 Return a small implementation plan mapped to these findings. Flag any design change that alters who can decrypt data. Do not silently downgrade encryption when an integration is missing.
+
+## 1a. Package architecture and dependency boundaries
+
+All new portable code follows the PolyMech package rules (`.cursor/skills/extract-package/SKILL.md` and `reference.md`): static library `pm-<name>-lib`, standalone test CLI `pm-<name>` (top-level project only), JSON on stdout (exit `0` ok, `1` error, `2` usage), `npm test` green inside the package before wiring any host target, and strictly **one-way** sibling dependencies.
+
+```text
+                Tanit Desktop / Android JNI / Account Service  (Phase H1+)
+                                      |
+                        packages/llm.cpp  (chat domain: turns, tools, budgets, importer)
+                       /              |               \
+    packages/database.cpp     packages/vfs.cpp      packages/encryption.cpp
+    (pm-database-lib)         (pm-vfs-lib)          (pm-encryption-lib)
+    SQLite + migrations       jailed mounts +       vault keys + record envelopes +
+    + opaque sync tables      opt-in pre/post       recovery kit + secretstream +
+          |                   crypto hooks          in-process sync/fault harness
+          |                   (optional adapter)          |
+          +----------------------+------------------------+
+                                 |
+                    packages/commons.cpp (optional under host: pm-commons-lib)
+                    paths, atomic_write, clocks, IDs, secure_storage (DPAPI/Hello on Win32)
+```
+
+### Package ownership and sibling rules
+
+- **`packages/commons.cpp` (`pm-commons-lib`)** — Shared primitives (`media::fs::atomic_write`, paths, IDs, clocks, `pm::storage::wrap_local_secret` / `unwrap_local_secret`). On Windows, `secure_storage_win.cpp` already wraps secrets with DPAPI or Windows Hello TPM (`MockWindowsHello` for tests). On Linux/POSIX, `secure_storage_linux.cpp` is currently pass-through — real vault code must explicitly reject non-secure wrappers rather than silently storing unwrapped vault keys. `packages/win32` (`pm-win32-lib`) stays scoped to Win32 UIA/clipboard/shell and is not a crypto or database dependency.
+- **`packages/encryption.cpp` (`pm-encryption-lib`, `pm-encryption`)** — Remains below `database.cpp`, `vfs.cpp`, `llm.cpp`, and hosts; links **no sibling** in standalone builds (only `libsodium`, optional `pm-commons-lib` under a host). Owns all cryptographic protocol logic over **opaque byte spans**:
+  - `VaultKey` / independent epoch keyring (no key derivation from a compromised epoch; purpose separation for records vs. file-key wrapping; historical epoch retention).
+  - Canonical binary **sync record envelope** (`upsert` / `tombstone`, XChaCha20-Poly1305 with random 24-byte nonce, client-only AAD separate from server `server_revision`/`cursor`, strict bounded parser).
+  - **Recovery kit** generation, local verification, and authenticated `VaultRecoveryPackage` wrap/unwrap.
+  - **Streaming artifact crypto** (`crypto_secretstream_xchacha20poly1305` with mandatory `FINAL` tag verification) + encrypted artifact manifest wrapping (kept separate from `FileOffer`/`PMFO`, whose manifest is cleartext).
+  - **Verified device vault-key transfer** reusing existing `Identity`, `pm::room` pairing (`PairOffer`/`PairAccept`/`Fingerprint`), and `Handshake`/`SecureChannel` (`PMEH`/`PME2`) with chat-sync-only capability scope.
+  - **Test-only in-process harnesses** inside `pm-encryption`: in-memory sync server stand-in (mirroring `pm::room::Broker`), hostile server / faulting store injectors, synthetic-marker leak oracle, KAT vectors (`tests/vectors/kat.v1.json`), and parser fuzzing (`pm-encryption fuzz`).
+- **`packages/database.cpp` (`pm-database-lib`, `pm-database`)** — Fresh standalone PolyMech package; links **no sibling** in standalone builds (links `pm-commons-lib` only if embedded under a host that provides it, never `encryption.cpp` or `llm.cpp`). Owns:
+  - Pinned SQLite amalgamation (≥ 3.45) compiled with deterministic flags (`FTS5`, `JSON1`/`JSONB`, `WAL`, `FOREIGN_KEYS`, `TEMP_STORE=MEMORY`, `THREADSAFE=1`) across Windows, Linux, and Android NDK.
+  - Small typed C++20 RAII surface (`Database`, `Transaction`, `Statement`, `Error` with `operator bool` true on failure matching `pm-vfs`/`pm-commons`, no exceptions across the API).
+  - Versioned forward-only migration runner, schema checksum/version checks, integrity check, backup/checkpoint helpers, and explicit connection/locking policy.
+  - **Generic encrypted-sync persistence tables** (opaque `record_id`, `vault_id`, `key_epoch`, `server_revision`, `local_state`, `outbox` pending operations, `sync_cursor`, `tombstones`, and `account_scope` partitioning) so atomic write+outbox, atomic pull-page+cursor, crash-rollback, and cross-account isolation are tested at package level without any `llm.cpp` dependency.
+  - Synthetic benchmark CLI subcommand (`pm-database bench`) comparing UTF-8 JSON text vs. JSONB and printing `EXPLAIN QUERY PLAN` output on synthetic large sessions.
+  - Domain-specific chat tables (`sessions`, `turns`, `tool_exchanges`, `artifacts`, `memories`, local context projections) may live as an optional schema module or in `packages/llm.cpp` once P1–P4 pass, keeping `pm-database-lib` reusable by non-LLM features too.
+- **`packages/vfs.cpp` (`pm-vfs-lib`, `pm-vfs-client`, `pm-vfs`)** — Continues to own jailed mounts/binds, streaming `open_read`/`write_stream`, `CommitGuard`, `operation_id`, and transfer tasks. Adds **opt-in pre/post operation hooks** (e.g., `ByteTransform` / streaming filter callbacks on write/read/stage) so:
+  - Default builds of `pm-vfs-lib` remain zero-crypto and keep no hard link to `pm-encryption-lib` or `libsodium`.
+  - Opt-in callers (and a `pm-vfs` test profile / adapter, e.g. `PM_VFS_WITH_ENCRYPTION=ON` on the CLI or a small composition helper) attach pre-write encryption (`secretstream` + random object naming + staging temp file) and post-read decryption (`FINAL` tag verification before atomic `publish_local`, discarding truncated/tampered downloads).
+- **`packages/llm.cpp`, Tanit desktop, Android, Account Service (deferred to Phase H1+)** — Own turn/tool/artifact/memory domain mapping, tool-result allowlisting and secret redaction, local-only privacy inheritance, branch/merge conflict UI, OS keystore adapters (Android Keystore, Windows DPAPI/Hello via `commons.cpp`), and PostgreSQL + RLS sync endpoints.
+
+### Boundary invariants across packages
+
+1. `encryption.cpp` never parses SQLite, JSON chat payloads, filenames, or HTTP account routes — bytes in, authenticated bytes out.
+2. `database.cpp` never holds plaintext keys or runs crypto — it persists opaque envelopes, local plaintext projections (owned by the caller), and transactional sync metadata.
+3. `vfs.cpp` never owns key management or trust policy — its opt-in pre/post hook only transforms streams at the storage boundary and fails closed (refusing to publish) when a hook returns an error.
+4. No package copies another sibling's implementation; cross-package end-to-end tests compose `pm-database-lib`, `pm-encryption-lib`, and `pm-vfs-lib` inside a dedicated package-level integration harness before touching Tanit or Android.
 
 ## 2. Boundaries and defaults
 
@@ -142,33 +192,45 @@ Keep the user profile as the ownership boundary. Store opaque records in related
 
 ## 7. Delivery sequence
 
+Work proceeds **package-first**: scaffold and pass standalone `npm test` suites across `database.cpp`, `encryption.cpp`, and `vfs.cpp` (Phases P1–P4) before modifying `packages/llm.cpp`, Tanit desktop, Android, or the account service (Phases H1–H4).
+
+### Package-level scaffolding and testing (zero host edits)
+
+| Stage | Package(s) | Deliverable | Exit condition |
+|---|---|---|---|
+| P1. Database package scaffold | `packages/database.cpp` | PolyMech package layout (`CMakeLists.txt`, `CMakePresets.json`, `package.json`, `scripts/`, `pm-database-lib`, `pm-database` CLI, root `package.json` aliases). Pinned SQLite ≥ 3.45 amalgamation, RAII C++20 API, migration runner, WAL/integrity checks, generic opaque sync-replica/outbox/cursor/tombstone tables, and synthetic JSON vs. JSONB `bench` subcommand. | `npm run build:cpp:database` and `npm run test:pm-database` pass on Windows; atomic write+outbox, atomic pull-page+cursor, crash-rollback, account partitioning, and `EXPLAIN QUERY PLAN` fixtures pass. |
+| P2. Vault crypto & sync harness | `packages/encryption.cpp` | `VaultKey` / independent epoch keyring, canonical sync record envelope (`upsert`/`tombstone`, client-only AAD), recovery kit + `VaultRecoveryPackage`, `crypto_secretstream` streaming artifact + encrypted manifest, device-approval vault transfer over existing pairing/`Handshake`, in-memory sync server stand-in + hostile fault modes, synthetic-marker leak oracle, KAT vectors (`kat.v1.json`), and parser fuzzing. | `npm run build:cpp:encryption` and `npm run test:pm-encryption` pass; two simulated devices round-trip records and artifacts, unapproved/revoked devices fail, wrong recovery secret leaves state unchanged, dropped-ack retries deduplicate, and zero synthetic markers leak. |
+| P3. Opt-in VFS encryption hooks | `packages/vfs.cpp` | Narrow pre-write / post-read byte-stream transform hook on `Store` / artifact staging (default build stays zero-crypto). Opt-in test adapter wiring `encryption.cpp` `secretstream` + random object naming + mandatory `FINAL` tag verification before `publish_local`. | `npm run test:pm-vfs` passes with hooks off (no regression) and with opt-in crypto on: ciphertext-only bytes on mount, truncated/tampered streams rejected before publish, abandoned staging files wiped. |
+| P4. Cross-package round-trip | `database.cpp` + `encryption.cpp` + `vfs.cpp` | Package-level integration driver composing two real SQLite files (`pm-database-lib`), real vault envelopes & `secretstream` (`pm-encryption-lib`), encrypted VFS mounts (`pm-vfs-lib`), and the in-memory sync server. | Exercises the package-testable items of Section 8 end-to-end (two-device convergence, offline branches/tombstones, dropped acks, crash mid-pull, recovery kit restore, device revoke + interrupted epoch rotation, Account A/B isolation) without touching `llm.cpp`, Tanit, or Android. |
+
+### Host and service integration (gated on P1–P4 green)
+
 | Stage | Deliverable | Exit condition |
 |---|---|---|
-| 0. Map the system | Completed evidence table, decisions, representative sanitized fixtures and threat model | Actual integration points and unknowns documented |
-| 1. Local store | SQLite adapter, versioned migrations and resumable importer behind a flag | Existing history opens offline and context construction matches fixtures |
-| 2. Device trust | Local key protection, approval, recovery and encrypted fixture exchange | Two native clients read the same test record and an unapproved client cannot |
-| 3. Incremental sync | Account service, outbox, cursor, revision checks and tombstones | Offline edits converge under retries, concurrent branches and restarts |
-| 4. Artifacts and memory | Encrypted file transfer, local extraction and provenance | A second device can continue the conversation with correct availability markers |
-| 5. Release | Revocation, rotation, retention, privacy review and user-facing recovery instructions | Acceptance evidence recorded and key-management design reviewed |
+| H0. Map host internals | Complete remaining `OPEN` rows in Section 1 (`llm.cpp` turns/tools, `server.cpp` pairing, Android Keystore, account service Postgres/RLS, diagnostics) and threat model. | Actual host integration points and unknowns documented. |
+| H1. Local chat store (`llm.cpp`) | Chat domain tables/migrations over `pm-database-lib`, tool-result allowlist/redactor, local-only privacy propagation, and resumable staging importer behind a flag. | Existing history opens offline and context construction matches fixtures on Windows and Android. |
+| H2. Platform trust & NDK | Configure `database.cpp` + `encryption.cpp` (`SA-16`) on Android NDK + Linux; wire Windows DPAPI/Hello (`commons.cpp/src/storage/secure_storage_win.cpp`) and Android Keystore; fail closed on non-secure wrappers. | Windows and Android pass identical KAT vectors, read each other's encrypted test records, and reject unapproved clients. |
+| H3. Account service & incremental sync | PostgreSQL tables, RLS, per-vault write serialization, resumable encrypted blob upload, outbox/cursor worker over live transport. | Offline desktop + phone edits converge under retries, concurrent branches, cursor expiry, and restarts. |
+| H4. Release gates | Revocation/rotation UX, retention policy, privacy/log audit, independent protocol review (`SA-15`), user-facing recovery kit instructions. | All Section 8 acceptance items checked and recorded; cloud sync enabled only after sign-off. |
 
 **Migration and rollback** — Import files and sidecars into a staging database. Preserve existing stable IDs or persist an old-to-new mapping. Validate counts, parent links, tool associations, attachments and reconstructed prompts. Quarantine malformed entries with redacted diagnostics. Repeat the import to prove idempotency. Keep originals untouched during validation. Document how to export post-cutover changes before rolling back. Avoid two independent active writers. Existing plaintext exports and backups need their own retention decision.
 
-**Performance check** — Compare the current implementation with SQLite on the same Windows and Android devices. Include a large synthetic session with bulky tool results. Record cold and warm session-list latency, last 20 turns, context selection, artifact lookup, peak memory and bytes transferred for one new turn. Report measured results without assuming SQLite wins every case.
+**Performance check** — Start with synthetic large-session benchmarks inside `pm-database bench` (P1) comparing UTF-8 JSON text vs. JSONB and verifying `EXPLAIN QUERY PLAN`. Once H1 lands, compare the current implementation with SQLite on the same Windows and Android devices. Include a large synthetic session with bulky tool results. Record cold and warm session-list latency, last 20 turns, context selection, artifact lookup, peak memory and bytes transferred for one new turn. Report measured results without assuming SQLite wins every case.
 
 ## 8. Acceptance checklist
 
-Use test accounts A and B, a desktop, a phone and a fresh replacement installation. Put unique synthetic markers in titles, tool arguments, nested JSON, filenames and file bytes.
+Use test accounts A and B, a desktop, a phone and a fresh replacement installation. Put unique synthetic markers in titles, tool arguments, nested JSON, filenames and file bytes. Items marked `[Pkg]` are first proven deterministically in Phases P1–P4 before host sign-off in H1–H4.
 
-- [ ] No marker, unwrapped key or recovery secret appears in sync requests, database exports, object paths, previews, logs or diagnostic events. Check cloud inference separately.
-- [ ] A password reset restores sign-in only. A replacement device restores using trusted approval or the recovery kit. Wrong recovery material leaves the vault unchanged.
-- [ ] Device removal prevents future sync and access to newly rotated content. Interrupt and resume rotation without losing earlier history.
-- [ ] Cross-account requests cannot read or modify records or files. Switching local accounts during a pending sync cannot upload to the new account.
-- [ ] Drop the response after server commit. Retry produces one accepted change. Crash during pull leaves either the complete page and cursor or neither.
-- [ ] Two offline replies to the same parent survive. A delayed edit cannot resurrect a deleted conversation, including after cursor expiry.
-- [ ] A modified envelope, mismatched record binding or truncated file fails verification. No unauthenticated content reaches the UI or agent.
-- [ ] A tool exchange round-trips with correct IDs. Import never replays a side effect. A withheld result has a safe continuation path.
-- [ ] Evicting context on the phone leaves desktop history intact. Local-only content stays local through summaries, exports to sync and derived artifacts.
-- [ ] Rebuild local indexes from restored records. Compare the next model request against the expected fixture for the same provider and budget.
+- [ ] `[Pkg + Host]` No marker, unwrapped key or recovery secret appears in sync requests, database exports, VFS mounts, object paths, previews, logs or diagnostic events. Check cloud inference separately.
+- [ ] `[Pkg + Host]` A password reset restores sign-in only (Host). A replacement device restores using trusted approval or the recovery kit. Wrong recovery material leaves the vault unchanged.
+- [ ] `[Pkg + Host]` Device removal prevents future sync and access to newly rotated content. Interrupt and resume rotation without losing earlier history.
+- [ ] `[Pkg + Host]` Cross-account requests cannot read or modify records or files. Switching local accounts during a pending sync cannot upload to the new account.
+- [ ] `[Pkg + Host]` Drop the response after server commit. Retry produces one accepted change. Crash during pull leaves either the complete page and cursor or neither.
+- [ ] `[Pkg + Host]` Two offline replies to the same parent survive. A delayed edit cannot resurrect a deleted conversation, including after cursor expiry.
+- [ ] `[Pkg + Host]` A modified envelope, mismatched record binding or truncated file fails verification. No unauthenticated content reaches the UI, VFS destination or agent.
+- [ ] `[Host]` A tool exchange round-trips with correct IDs. Import never replays a side effect. A withheld result has a safe continuation path.
+- [ ] `[Host]` Evicting context on the phone leaves desktop history intact. Local-only content stays local through summaries, exports to sync and derived artifacts.
+- [ ] `[Host]` Rebuild local indexes from restored records. Compare the next model request against the expected fixture for the same provider and budget.
 
 **Return to the maintainer** — Submit the completed evidence table, chosen defaults, changed files, migration and rollback commands, test results by platform, measured performance and unresolved risks. Clearly mark unrun tests and decisions requiring product approval. Keep cloud sync disabled until recovery, isolation and failure handling have been demonstrated.
 
