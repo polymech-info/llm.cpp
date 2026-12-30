@@ -475,6 +475,8 @@ LLMClient::LLMClient(const KBotOptions& opts)
         else                              base_url_ = "https://api.openai.com/v1"; // Fallback to openai API
     } else {
         base_url_ = opts.base_url;
+        while (!base_url_.empty() && (base_url_.back() == '/' || base_url_.back() == '\\'))
+            base_url_.pop_back();
     }
 
     // Default models based on router (from client.ts)

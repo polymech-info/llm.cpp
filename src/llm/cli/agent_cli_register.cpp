@@ -175,6 +175,8 @@ void pm_image_register_llm(CLI::App& app, PmImageCliState& s) {
         "Provider to query: local | llama | vlm | whisper | tanit | pixlwiz | openai | openrouter | replicate | <name from `llm info providers`>")->required(true);
     s.llm_info_models_cmd->add_flag("--no-cache", s.llm_info_models_no_cache,
         "Bypass the disk cache and force a live HTTP fetch (tanit / pixlwiz / openai / openrouter).");
+    s.llm_info_models_cmd->add_option("--scope", s.llm_info_models_scope,
+        "OpenRouter media scope: image | vision | video. Empty lists the text catalog.");
     s.llm_info_models_cmd->add_flag("--json", s.llm_info_json, "Output JSON");
 
 #if FEATURE_HOME_LLM_TOOLS

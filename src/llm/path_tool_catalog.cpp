@@ -408,7 +408,7 @@ std::vector<ToolDef> tool_catalog() {
     const auto app_command_tools = media::llm::app_command::tool_defs();
     out.insert(out.end(), app_command_tools.begin(), app_command_tools.end());
 #endif
-    enrich_create_video_from_replicate_cache(out);
+    enrich_create_video_schema(out);
     return out;
 }
 

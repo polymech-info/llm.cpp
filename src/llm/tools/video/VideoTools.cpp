@@ -4,65 +4,40 @@
 #include "core/cli_cancel.hpp"
 #include "core/settings_runtime.hpp"
 #include "core/transform.hpp"
+#include "json/json_utils.hpp"
 #include "llm/llm_image_tool_defaults.hpp"
 #include "core/pixlwiz_provider_models_cli.hpp"
-#include "core/replicate_provider_models_cli.hpp"
+#include "string/string_utils.hpp"
 
-#include <cctype>
 #include <string>
 #include <vector>
-#include "string/string_utils.hpp"
 
 namespace media::llm::path::detail {
 
 namespace {
 
 int json_int_or(const nlohmann::json& args, const char* key, int fallback) {
-    if (!args.contains(key) || args[key].is_null())
-        return fallback;
-    if (args[key].is_number_integer())
-        return args[key].get<int>();
-    if (args[key].is_string()) {
+    if (args.is_object() && args.contains(key) && args[key].is_string()) {
         try {
             return std::stoi(args[key].get<std::string>());
         } catch (...) {
             return fallback;
         }
     }
-    return fallback;
+    return static_cast<int>(media::json::int_or(args, key, fallback));
 }
 
-std::string json_string_or(const nlohmann::json& args, const char* key, const std::string& fallback = {}) {
-    if (args.contains(key) && args[key].is_string())
-        return args[key].get<std::string>();
-    return fallback;
-}
-
-bool json_bool_or(const nlohmann::json& args, const char* key, bool fallback) {
-    if (!args.contains(key) || args[key].is_null())
-        return fallback;
-    if (args[key].is_boolean())
-        return args[key].get<bool>();
-    return fallback;
+std::string json_text_or(const nlohmann::json& args, const char* key, const std::string& fallback = {}) {
+    const std::string value = media::json::text_or(args, key);
+    return value.empty() ? fallback : value;
 }
 
 std::vector<std::string> json_path_list(const nlohmann::json& args, const char* key) {
-    std::vector<std::string> out;
-    if (!args.contains(key) || args[key].is_null())
-        return out;
-    const auto& v = args[key];
-    if (v.is_string()) {
-        const std::string s = v.get<std::string>();
-        if (!s.empty())
-            out.push_back(s);
-        return out;
-    }
-    if (v.is_array()) {
-        for (const auto& item : v) {
-            if (item.is_string() && !item.get<std::string>().empty())
-                out.push_back(item.get<std::string>());
-        }
-    }
+    const std::string one = media::json::text_or(args, key);
+    if (!one.empty())
+        return {one};
+    std::vector<std::string> out = get_string_array(args, key);
+    std::erase_if(out, [](const std::string& s) { return s.empty(); });
     return out;
 }
 
@@ -76,10 +51,8 @@ std::string keyframe_path_key(std::string p) {
     for (char& c : p) {
         if (c == '\\')
             c = '/';
-        else
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
-    return p;
+    return media::strutil::lower_ascii(std::move(p));
 }
 
 bool keyframes_agree(const std::string& a, const std::string& b) {
@@ -110,10 +83,12 @@ ExecuteResult do_create_video(const nlohmann::json& args, const std::string& too
     }
 
     const std::string provider_lc = opt.provider;
-    const bool tanit_video = (provider_lc == "tanit")
-        && media::pixlwiz_cli::is_tanit_video_model(opt.model);
+    if (provider_lc != "tanit" && provider_lc != "openrouter") {
+        return fatal(pfx + "unsupported video provider `" + provider_lc
+                     + "`: set Chat -> Video to Tanit or OpenRouter");
+    }
 
-    std::string prompt = json_string_or(args, "prompt");
+    std::string prompt = media::json::text_or(args, "prompt");
     if (prompt.empty())
         return fatal(pfx + "`prompt` must be a non-empty string");
     opt.prompt = prompt;
@@ -148,12 +123,8 @@ ExecuteResult do_create_video(const nlohmann::json& args, const std::string& too
     if (media::cli::cancel_requested())
         return fatal(pfx + "interrupted (Ctrl+C)");
 
-    opt.video_first_frame = json_string_or(args, "start_frame");
-    if (opt.video_first_frame.empty())
-        opt.video_first_frame = json_string_or(args, "image");
-    opt.video_last_frame = json_string_or(args, "last_frame");
-    if (opt.video_last_frame.empty())
-        opt.video_last_frame = json_string_or(args, "lastFrame");
+    opt.video_first_frame = json_text_or(args, "start_frame", media::json::text_or(args, "image"));
+    opt.video_last_frame = json_text_or(args, "last_frame", media::json::text_or(args, "lastFrame"));
     {
         std::vector<std::string> src = json_path_list(args, "src");
         if (src.empty())
@@ -194,7 +165,7 @@ ExecuteResult do_create_video(const nlohmann::json& args, const std::string& too
     opt.resize_first = true;
     opt.preresize_raw_only = false;
     {
-        const std::string frame_res = json_string_or(args, "resolution");
+        const std::string frame_res = media::json::text_or(args, "resolution");
         if (frame_res == "1080p")
             opt.resize_width = 1920;
         else if (frame_res == "4K" || frame_res == "2160p")
@@ -203,124 +174,45 @@ ExecuteResult do_create_video(const nlohmann::json& args, const std::string& too
             opt.resize_width = 1280;
     }
 
-    if (tanit_video) {
-        opt.video_duration = json_int_or(args, "duration", json_int_or(args, "seconds", 0));
-        opt.video_resolution = json_string_or(args, "resolution");
-        opt.aspect_ratio = json_string_or(args, "aspect_ratio", json_string_or(args, "aspectRatio"));
-        opt.video_generate_audio = json_bool_or(args, "generate_audio", false);
+    opt.video_duration = json_int_or(args, "duration", json_int_or(args, "seconds", 0));
+    opt.video_resolution = media::json::text_or(args, "resolution");
+    opt.aspect_ratio = json_text_or(args, "aspect_ratio", media::json::text_or(args, "aspectRatio"));
+    opt.video_generate_audio = media::json::flag_or(args, "generate_audio", false);
 
-        nlohmann::json extra = nlohmann::json::object();
-        static const char* kPassthrough[] = {
-            "personGeneration", "negativePrompt", "enhancePrompt", "conditioningScale",
-        };
-        for (const char* k : kPassthrough) {
-            if (args.contains(k) && !args[k].is_null())
-                extra[k] = args[k];
-        }
-        if (!extra.empty())
-            opt.provider_options = std::move(extra);
-
-        const std::string intended_path = out_path.empty()
-            ? media::default_replicate_video_output_path(opt.prompt)
-            : out_path;
-        nlohmann::json meta = nlohmann::json::object();
-        meta["intended_output_path"] = intended_path;
-        meta["note"] = "Tanit video via LiteLLM POST /v1/videos. On success `output_path` is authoritative.";
-
-        const media::TransformResult tr = media::create_video(out_path, opt, nullptr, nullptr);
-        std::vector<PerFileResult> out;
-        PerFileResult r;
-        r.path = intended_path;
-        if (tr.ok) {
-            r.ok = true;
-            r.output_path = tr.output_path.empty() ? intended_path : tr.output_path;
-            r.path = r.output_path;
-            meta["output_path"] = r.output_path;
-            if (!tr.ai_text.empty())
-                meta["job_id"] = tr.ai_text;
-            r.result = std::move(meta);
-        } else {
-            r.error = tr.error;
-            r.result = std::move(meta);
-        }
-        out.push_back(std::move(r));
-        return build_envelope(tool, std::move(out));
-    }
-
-    auto replicate_slug_ok = [](const std::string& m) -> bool {
-        return !m.empty() && m.find('/') != std::string::npos;
+    nlohmann::json extra = nlohmann::json::object();
+    static const char* kPassthrough[] = {
+        "personGeneration", "negativePrompt", "enhancePrompt", "conditioningScale",
     };
-    if (!replicate_slug_ok(opt.model))
-        return fatal(pfx + "model `" + opt.model + "` is not a Replicate slug and is not a Tanit video alias");
-
-    nlohmann::json flat;
-    nlohmann::json required_keys;
-    std::string    openapi_err;
-    if (!media::replicate_cli::lookup_replicate_openapi_input_flat(opt.model, flat, required_keys, openapi_err))
-        return fatal(pfx + "OpenAPI Input not available for model `" + opt.model + "`: " + openapi_err);
-
-    nlohmann::json input = nlohmann::json::object();
-    for (auto it = flat.begin(); it != flat.end(); ++it) {
-        const std::string& k = it.key();
-        if (!args.contains(k))
-            continue;
-        if (args[k].is_null())
-            continue;
-        input[k] = args[k];
+    for (const char* k : kPassthrough) {
+        if (args.contains(k) && !args[k].is_null())
+            extra[k] = args[k];
     }
+    if (!extra.empty())
+        opt.provider_options = std::move(extra);
 
-    if (!opt.video_first_frame.empty() && !input.contains("image"))
-        input["image"] = opt.video_first_frame;
-    if (!opt.video_last_frame.empty() && !input.contains("last_frame"))
-        input["last_frame"] = opt.video_last_frame;
-    if (!opt.reference_images.empty() && !input.contains("reference_images")) {
-        nlohmann::json refs = nlohmann::json::array();
-        for (const auto& p : opt.reference_images)
-            refs.push_back(p);
-        input["reference_images"] = std::move(refs);
-    }
+    const std::string intended_path = out_path.empty()
+        ? media::default_video_output_path(opt.prompt)
+        : out_path;
+    nlohmann::json meta = nlohmann::json::object();
+    meta["intended_output_path"] = intended_path;
+    meta["note"] = provider_lc == "openrouter"
+        ? "OpenRouter video via POST /v1/videos. On success `output_path` is authoritative."
+        : "Tanit video via LiteLLM POST /v1/videos. On success `output_path` is authoritative.";
 
-    for (const auto& r : required_keys) {
-        if (!r.is_string())
-            continue;
-        const std::string rk = r.get<std::string>();
-        if (!input.contains(rk))
-            return fatal(pfx + "missing required OpenAPI Input field `" + rk + "`");
-    }
-
-    if (input.contains("prompt") && input["prompt"].is_string())
-        opt.prompt = input["prompt"].get<std::string>();
-    if (opt.prompt.empty())
-        return fatal(pfx + "`prompt` must be a non-empty string in the tool arguments (Replicate Input)");
-
-    resolve_tool_paths_strings_in_json(input);
-
-    const std::string intended_path = media::replicate_video_intended_output_path(out_path, input, opt.prompt);
-    nlohmann::json      meta          = nlohmann::json::object();
-    meta["intended_output_path"]     = intended_path;
-    meta["note"] =
-        "If Replicate returns a different video container, the written file may use another suffix than a `.png` "
-        "placeholder; on success `output_path` is authoritative.";
-
-    const std::string          rpath = out_path;
-    const media::TransformResult tr =
-        media::replicate_video_replicate_input(std::move(input), out_path, opt, nullptr);
+    const media::TransformResult tr = media::create_video(out_path, opt, nullptr, nullptr);
     std::vector<PerFileResult> out;
-    PerFileResult              r;
+    PerFileResult r;
     r.path = intended_path;
     if (tr.ok) {
-        r.ok          = true;
-        r.output_path = tr.output_path.empty() ? rpath : tr.output_path;
-        r.path        = r.output_path;
+        r.ok = true;
+        r.output_path = tr.output_path.empty() ? intended_path : tr.output_path;
+        r.path = r.output_path;
         meta["output_path"] = r.output_path;
-        if (!tr.ai_text.empty()) meta["ai_text"] = tr.ai_text;
-        if (!tr.replicate_prediction_web_url.empty())
-            meta["replicate_web_url"] = tr.replicate_prediction_web_url;
+        if (!tr.ai_text.empty())
+            meta["job_id"] = tr.ai_text;
         r.result = std::move(meta);
     } else {
-        r.error  = tr.error;
-        if (!tr.replicate_prediction_web_url.empty())
-            meta["replicate_web_url"] = tr.replicate_prediction_web_url;
+        r.error = tr.error;
         r.result = std::move(meta);
     }
     out.push_back(std::move(r));
@@ -424,7 +316,7 @@ ToolDef make_create_video() {
         "not keyframes. When the host Filmstrip inject already pins start/end, do not also pass src/paths. "
         "**Single-call rule: at most one `create_video` per user request.** Never auto-retry after a failure. "
         "Tanit aliases (`video-fast`, `video-deep`) use LiteLLM `/v1/videos` (OpenRouter Veo). "
-        "Replicate slugs keep the native predictions path. The reply carries "
+        "The reply carries "
         "`results[0].result.intended_output_path` (and `output_path` when `ok`). "
         "Always use the successful `output_path` as authoritative. On Android, Tanit keeps that "
         "tool-readable file and Settings \u2192 Save to device controls the additional Movies copy.",
@@ -432,7 +324,7 @@ ToolDef make_create_video() {
     };
 }
 
-void enrich_create_video_from_replicate_cache(std::vector<ToolDef>& tools) {
+void enrich_create_video_schema(std::vector<ToolDef>& tools) {
     for (ToolDef& t : tools) {
         if (t.name != "create_video")
             continue;
@@ -450,22 +342,12 @@ void enrich_create_video_from_replicate_cache(std::vector<ToolDef>& tools) {
                 + "` (Tanit / LiteLLM `/v1/videos`). Durations are 4 / 6 / 8 only.";
             return;
         }
-
-        if ((provider != "replicate" && provider != "tanit")
-            || model.find('/') == std::string::npos)
-            return;
-
-        nlohmann::json flat;
-        nlohmann::json required_arr;
-        std::string    err;
-        if (!media::replicate_cli::lookup_replicate_openapi_input_flat(model, flat, required_arr, err)) {
-            t.description += "\n\n(OpenAPI Input for `" + model + "` not in local model cache: " + err
-                + " \u2014 refresh models in Settings \u2192 Video.)";
+        if (provider == "openrouter") {
             t.input_schema = create_video_fallback_input_schema();
+            t.description += "\n\nCurrent Chat \u2192 Video model: `" + model
+                + "` (OpenRouter `/v1/videos`). Image-to-video models need a start frame.";
             return;
         }
-
-        t.input_schema = media::replicate_cli::openapi_flat_to_create_tool_parameters(flat, required_arr);
         return;
     }
 }

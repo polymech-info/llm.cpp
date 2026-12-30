@@ -11,7 +11,7 @@
 //                                       image_create, image_understand, image_from_camera
 //                                       + internal image_compress / image_meta
 //                                       + the transform file-progress hook
-//   video/      VideoTools.cpp       – create_video (+ replicate enrichment)
+//   video/      VideoTools.cpp       – create_video (+ catalog schema enrichment)
 //   audio/      AudioTools.cpp       – speak, play_file, audio_transcribe (FEATURE_STT)
 //                                       + abort_active_speak_impl + g_tts_out
 //   memory/     MemoryTools.cpp      – memory_read / write / append_event / find
