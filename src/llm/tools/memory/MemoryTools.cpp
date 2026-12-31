@@ -1,21 +1,12 @@
 // Copyright PolyMech / pm-image. Internal use only.
 #include "llm/tools/memory/MemoryTools.hpp"
-#include "json/json_utils.hpp"
 
 #include "llm/agent_memory.hpp"
 #include "llm/agent_memory_recall.hpp"
 #include "llm/chat_session_store.hpp"
-#include "model/resource_types.hpp"
-#include "pm_branding_config.hpp"
-
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-#include "storage/secure_storage.hpp"
-#endif
 
 #include <algorithm>
 #include <cctype>
-#include <filesystem>
-#include <fstream>
 #include <vector>
 #include "string/string_utils.hpp"
 
@@ -29,19 +20,10 @@ namespace {
 // so in-memory ephemeral state is preserved as before.
 //
 // For regular chat turns (including single-turn CLI calls) we persist one
-// global long-term memory document:
-//   default_memory.doc
-// under the sessions storage root (secure URI when secure backend is active).
+// global long-term memory document in the SQLite session store as `m.global`.
 //
 // Document format:
 //   { "memory_state": { ... }, "updated_at": "..." }
-
-constexpr const char* k_default_memory_doc_name = "default_memory.doc";
-
-std::string default_memory_uri()
-{
-    return std::string("pm://session-memory/") + k_default_memory_doc_name;
-}
 
 std::vector<std::string> normalize_tags(const nlohmann::json& tags_arg)
 {
@@ -57,142 +39,24 @@ std::vector<std::string> normalize_tags(const nlohmann::json& tags_arg)
     return tags;
 }
 
-bool secure_plaintext_allowed(media::llm::chat_sessions::ProtectionMode protection)
-{
-    using ProtectionMode = media::llm::chat_sessions::ProtectionMode;
-    return protection == ProtectionMode::Plain || protection == ProtectionMode::Signed;
-}
-
 bool load_default_memory_document(nlohmann::json& out_document, bool& found, std::string& err)
 {
-    err.clear();
-    found = false;
-    out_document = nullptr;
-
-    auto options = media::llm::chat_sessions::active_options();
-    if (options.protection == media::llm::chat_sessions::ProtectionMode::Plain ||
-        options.protection == media::llm::chat_sessions::ProtectionMode::Encrypted) {
-        options.protection = media::llm::chat_sessions::ProtectionMode::Signed;
-    }
-    const auto root = options.root_override.empty() ? media::llm::agent::session_store_dir()
-                                                     : options.root_override;
-
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-    {
-        pm::storage::DocumentLoadPolicy policy;
-        policy.allowed_trust = {pm::model::TrustLevel::UserLocal};
-        policy.require_encryption =
-            options.protection == media::llm::chat_sessions::ProtectionMode::Encrypted ||
-            options.protection == media::llm::chat_sessions::ProtectionMode::EncryptedWithUserPresence;
-        policy.require_signature = options.protection != media::llm::chat_sessions::ProtectionMode::Plain;
-        policy.allow_vendor_seed_plaintext = secure_plaintext_allowed(options.protection);
-
-        const auto paths = pm::storage::resolve_storage_paths(root);
-        const auto loaded = pm::storage::load_document(paths, default_memory_uri(), policy);
-        if (!loaded.ok) {
-            if (loaded.error.rfind("document not found:", 0) == 0)
-                return true;
-            err = loaded.error;
-            return false;
-        }
-        found = true;
-        try {
-            out_document = media::json::try_parse(std::string_view(
-                reinterpret_cast<const char*>(loaded.document.data.data()),
-                loaded.document.data.size()));
-        } catch (...) {
-            out_document = nullptr;
-        }
-        if (!out_document.is_object()) {
-            err = "invalid default memory json";
-            out_document = nullptr;
-            return false;
-        }
-        return true;
-    }
-#endif
-
-    const auto path = root / k_default_memory_doc_name;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec))
-        return true;
-    std::ifstream f(path, std::ios::binary);
-    if (!f) {
-        err = "open default memory failed";
+    if (!media::llm::chat_sessions::load_global_memory_document(out_document, found, err))
         return false;
-    }
-    out_document = media::json::try_parse(f);
-    if (!out_document.is_object()) {
+    if (found && !out_document.is_object()) {
         err = "invalid default memory json";
         out_document = nullptr;
         return false;
     }
-    found = true;
     return true;
 }
 
 bool save_default_memory_document(const nlohmann::json& document, std::string& err)
 {
-    err.clear();
-    auto options = media::llm::chat_sessions::active_options();
-    if (options.protection == media::llm::chat_sessions::ProtectionMode::Plain ||
-        options.protection == media::llm::chat_sessions::ProtectionMode::Encrypted) {
-        options.protection = media::llm::chat_sessions::ProtectionMode::Signed;
-    }
-    const auto root = options.root_override.empty() ? media::llm::agent::session_store_dir()
-                                                     : options.root_override;
-
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-    {
-        const std::string text = document.dump(2);
-        pm::storage::PutDocumentRequest req;
-        req.uri = default_memory_uri();
-        req.type = pm::model::ResourceType::SessionMemory;
-        req.trust = pm::model::TrustLevel::UserLocal;
-        req.version = "1";
-        req.provider = pm::brand::k_app_id_u8;
-        req.encrypt = !secure_plaintext_allowed(options.protection);
-        req.allow_plaintext_seed = secure_plaintext_allowed(options.protection);
-        req.data.assign(text.begin(), text.end());
-
-        const auto paths = pm::storage::resolve_storage_paths(root);
-        const auto saved = pm::storage::put_document(paths, req);
-        if (!saved.ok) {
-            err = saved.error;
-            return false;
-        }
-        if (options.protection != media::llm::chat_sessions::ProtectionMode::Plain) {
-            const auto signed_doc = pm::storage::sign_document(paths, req.uri);
-            if (!signed_doc.ok) {
-                err = signed_doc.error;
-                return false;
-            }
-        }
-        return true;
-    }
-#endif
-
-    const auto path = root / k_default_memory_doc_name;
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    if (ec) {
-        err = ec.message();
-        return false;
-    }
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f) {
-        err = "open default memory failed";
-        return false;
-    }
-    f << document.dump(2);
-    if (!f.good()) {
-        err = "write default memory failed";
-        return false;
-    }
-    return true;
+    return media::llm::chat_sessions::save_global_memory_document(document, err);
 }
 
-/// Load the long-term memory_state JSON from default_memory.doc.
+/// Load the long-term memory_state JSON from the global SQLite memory document.
 /// Returns empty object when no document exists yet.
 nlohmann::json default_memory_doc_read(std::string& err)
 {
@@ -347,7 +211,7 @@ ExecuteResult do_memory_write(const nlohmann::json& args) {
             args.contains("tags") ? normalize_tags(args["tags"]) : std::vector<std::string>{};
         std::string err;
         if (!default_memory_doc_write(args["state"], tags, err))
-            return simple_error("memory_write: " + (err.empty() ? "secure storage unavailable" : err));
+            return simple_error("memory_write: " + (err.empty() ? "session storage unavailable" : err));
         ExecuteResult r;
         r.ok = true;
         r.envelope = nlohmann::json{
@@ -804,7 +668,7 @@ ExecuteResult do_memory_find(const nlohmann::json& args) {
                 if (!it.value().is_object()) continue;
                 nlohmann::json row{
                     {"kind", "default_memory_item"},
-                    {"sessionId", "default_memory.doc"},
+                    {"sessionId", "global"},
                     {"key", it.key()},
                     {"value", it.value().value("value", nlohmann::json{})},
                     {"tags", it.value().value("tags", nlohmann::json::array())},
@@ -832,7 +696,7 @@ ExecuteResult do_memory_find(const nlohmann::json& args) {
             if (matches) {
                 results.push_back(nlohmann::json{
                     {"kind", "default_memory"},
-                    {"sessionId", "default_memory.doc"},
+                    {"sessionId", "global"},
                     {"state", state},
                 });
             }

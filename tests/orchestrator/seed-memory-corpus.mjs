@@ -2,7 +2,7 @@
  * Seed synthetic cross-session memory for recall benchmarks.
  *
  * Uses tanit-security `session-store memory-put` so documents land in the same
- * secure session-memory store the agent harness reads via PM_IMAGE_SESSION_DIR.
+ * SQLite session-memory store the agent harness reads via PM_IMAGE_SESSION_DIR.
  */
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';

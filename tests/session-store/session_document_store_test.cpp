@@ -109,6 +109,20 @@ int main()
     nlohmann::json dumped_json = nlohmann::json::parse(dumped, nullptr, false);
     expect(dumped_json.is_object() && dumped_json.value("title", "") == "Dump Me", "sqlite dump transcript json");
 
+    nlohmann::json global_memory{
+        {"memory_state", {{"hometown", "LisbonHarbor"}}},
+        {"memory_items", {{"hometown", {{"value", "LisbonHarbor"}}}}},
+        {"updated_at", "2026-07-01T00:02:00Z"},
+    };
+    expect(sqlite.save(memory_key("global"), global_memory, err), "sqlite save global memory " + err);
+    nlohmann::json loaded_global;
+    bool found_global = false;
+    expect(sqlite.load(memory_key("global"), loaded_global, found_global, err) && found_global
+               && loaded_global["memory_state"].value("hometown", "") == "LisbonHarbor",
+           "sqlite load global memory");
+    expect(sqlite.dump_session("global", dump_dir, err), "sqlite dump global memory " + err);
+    expect(fs::exists(dump_dir / "global" / "memory.json"), "sqlite dump wrote global memory.json");
+
     fs::remove_all(root, ec);
     if (g_fails) {
         std::cerr << g_fails << " checks failed\n";

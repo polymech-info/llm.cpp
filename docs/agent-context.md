@@ -112,7 +112,7 @@ appended after the persona, so a blow-up cuts memory first.
 | Store | Write | Next turn |
 | --- | --- | --- |
 | Session document for `task_id` | `MemoryFeature` on finish (`turn_pair`, artifacts, instructions). `memory_write` **with** `task_id` calls `session_write_memory`. | `session_load` → `turn.memory_state` / `turn.recent_events`. Injected by the system prompt when the feature bits say so. |
-| `default_memory.doc` (`pm://session-memory/default_memory.doc`) | `memory_write` **without** `task_id`. | Not loaded by `session_load`. Not pasted into the system prompt. Reachable by `memory_read`, and as a hybrid-recall candidate (`collect_default_memory_candidates`). |
+| Global memory (`m.global` in `chat-sessions.sqlite`) | `memory_write` with `scope=global`. | Not loaded by `session_load`. Not pasted into the system prompt. Reachable by `memory_read`, and as a hybrid-recall candidate (`collect_default_memory_candidates`). |
 
 `do_memory_write` tells the model, for both paths: "It will be injected
 into your system prompt on the next turn." That sentence is true only for
@@ -120,8 +120,8 @@ the `task_id` path. The default path stores a long-term document and waits
 for a later `memory_read` or a recall hit.
 
 The system-prompt line added for secrets ("persist … for this session")
-describes the session, not `default_memory.doc`. The Android system prompt
-also says `memory_write` saves `default_memory.doc`, and that `memory_find`
+describes the session, not global memory. The Android system prompt
+also says `memory_write` saves global memory, and that `memory_find`
 searches long-term facts. The dynamic `## Recent turns` block tells the
 model to call `memory_find` to recover a truncated reply. Those are three
 different jobs for one tool name.
@@ -140,7 +140,7 @@ Defaults, after `session_load`, inside `build_system_prompt_impl` when
 | `## Relevant Session Rules` | `InjectRules` | **1500** bytes, **20** stored rules | Includes synthesized "act on the newest item, do not ask" rules. |
 | `## Recalled memory` | `InjectPendingRecall` | `k_recall_inject_chars` (**1500**) at render | Whatever hybrid recall enqueued at the **start** of this turn. |
 | `## Conversation History` | `ReplayTranscript` | up to **36_000** bytes (`k_session_memory_inject_chars`) | Off by default. This is the only automatic dump of `recent_events`. |
-| `## Stored Memory` | none; runs whenever `memory_state` is a non-empty object | **2000** bytes if the object has no items/artifacts/instructions, else **800** bytes of leftover keys | Not `default_memory.doc`. |
+| `## Stored Memory` | none; runs whenever `memory_state` is a non-empty object | **2000** bytes if the object has no items/artifacts/instructions, else **800** bytes of leftover keys | Session facts. Global facts live in `m.global`. |
 
 At capture, `turn_pair` user and assistant strings are clamped to
 `k_session_item_summary_chars` (**400**) when `TruncateSummaries` is on.
@@ -190,12 +190,12 @@ recent files.
 rendered. A scheduled tick injects at most **8** events and **2000** bytes
 (`k_scheduled_events_inject_max`, `k_prompt_json_inject_chars`).
 
-**Facts in `default_memory.doc`.** No LRU in the session evictor. They
-are a different file. They disappear from the model's point of view when
+**Facts in global memory.** No LRU in the session evictor. They
+live in `m.global`. They disappear from the model's point of view when
 recall does not select them and nobody calls `memory_read`.
 
 **Hybrid recall.** `MemoryRecallFeature::on_prepare` searches the current
-user text against session items and `default_memory.doc`, then may set
+user text against session items and global memory, then may set
 `pending_recall_inject` for the system prompt of **this** turn (the search
 ran before the prompt was built). Hits already in the recent Session Items
 window are suppressed. A fact that was truncated inside `## Recent turns`

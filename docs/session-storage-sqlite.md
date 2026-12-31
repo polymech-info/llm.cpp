@@ -70,7 +70,7 @@ Unknowns that stay OPEN: product choice of default at-rest protection after H1; 
 
 ## 1c. First consumer: `chat_session_store` SQLite-only
 
-Inspected and started 31 December 2026. The public `media::llm::chat_sessions` API stays the host contract. Desktop UI, JNI, and the security CLI keep calling `save` / `load` / `list_meta` / memory and log document helpers. Filesystem and secure-document session adapters are gone. SQLite is mandatory. Android `ChatSessions` lists, loads, saves, and deletes through JNI into that same store. Pins, last-id, and the schedule index stay small profile files.
+Inspected and started 31 December 2026. The public `media::llm::chat_sessions` API stays the host contract. Desktop UI, JNI, and the security CLI keep calling `save` / `load` / `list_meta` / memory and log document helpers. Filesystem and secure-document session adapters are gone. SQLite is mandatory. Android `ChatSessions` lists, loads, saves, and deletes through JNI into that same store. Global user facts live in the reserved memory document `m.global`. `list_session_memory_ids` omits that id so it does not appear as a chat. Pins, last-id, and the schedule index stay small profile files.
 
 ### Why the old store was unsafe to extend
 
@@ -104,12 +104,19 @@ Implementations:
 
 Stale settings or env tokens cannot select files or secure documents. GPO keeps SQLite and may still raise protection. Default protection is `Plain`. Encryption stays optional; requesting `encrypted` fails closed until a PayloadCodec is wired. SQLite writes are local-only (`queue_sync=false`). Artifact bytes stay on VFS. Debug dump writes readable JSON under `session-store dump --out <dir>`.
 
+### Build and sync boundary
+
+Desktop and Android compile `pm-database-lib` with `PM_DATABASE_BACKEND_POSTGRES=OFF`. Those hosts keep `chat-sessions.sqlite` and talk to a sync service over the HTTP server API. Clients do not link libpq and do not open PostgreSQL.
+
+PostgreSQL is a server-side store behind that API. `PgSyncStore` stays in the standalone `pm-database` package CLI (`pm-database pg serve`) and in a later in-process agent backend that runs on the server. Host `CMakeLists.txt`, `cmake/android-agent.cmake`, and `packages/llm.cpp/tests/session-store` force the Postgres backend off.
+
 SQLite mapping, account `local`, vault `chat`:
 
 | Document | collection | record_id | parent_id |
 |---|---|---|---|
 | Transcript | `session` | `t.<session>` | session id |
 | Memory | `session-memory` | `m.<session>` | session id |
+| Global memory | `session-memory` | `m.global` | `global` |
 | Log | `session-log` | `l.<session>__<log>` | session id |
 
 `RecordStore` keys rows by `(account_id, vault_id, record_id)`, so transcript and memory cannot share the bare session id. Database file: `<root>/chat-sessions.sqlite`.
@@ -118,7 +125,8 @@ SQLite mapping, account `local`, vault `chat`:
 
 - `agent_memory.cpp` persist, load, journal, list, delete, and snapshots always go through `chat_sessions` document APIs.
 - `agent_runner_log.cpp` always `save_session_log_document`. Legacy files still also write `opts.log_path` so existing fallback readers keep working until import.
-- `try_list_secure_memory_ids` lists memory ids for every backend. `list_session_memory_ids` is the new name.
+- `try_list_secure_memory_ids` lists memory ids for every backend. `list_session_memory_ids` is the new name. Both omit the reserved global-memory id.
+- `memory_write` / `memory_read` with `scope=global` load and save `m.global` through `load_global_memory_document` / `save_global_memory_document`.
 - `chat_session_store.cpp` serializes document access with one recursive mutex.
 - `seed_from_agent_session` copies agent memory through `save_session_memory_document`.
 
@@ -337,7 +345,7 @@ Work proceeds **package-first**: scaffold and pass standalone `npm test` suites 
 | H0. Map host internals | Complete remaining `OPEN` rows in Section 1 (`llm.cpp` turns/tools, `server.cpp` pairing, Android Keystore, account service Postgres/RLS, diagnostics) and threat model. | Done 31 December 2026: Section 1 and Section 1b. Remaining OPEN items are H2–H4 (NDK crypto, account RLS, cloud URLs, log audit). |
 | H1. Local chat store (`llm.cpp`) | Chat domain tables/migrations over `pm-database-lib`, tool-result allowlist/redactor, local-only privacy propagation, and resumable staging importer behind a flag. | Existing history opens offline and context construction matches fixtures on Windows and Android. |
 | H2. Platform trust & NDK | Configure `database.cpp` + `encryption.cpp` (`SA-16`) on Android NDK + Linux; wire Windows DPAPI/Hello (`commons.cpp/src/storage/secure_storage_win.cpp`) and Android Keystore; fail closed on non-secure wrappers. | Windows and Android pass identical KAT vectors, read each other's encrypted test records, and reject unapproved clients. |
-| H3. Account service & incremental sync | PostgreSQL tables, RLS, per-vault write serialization, resumable encrypted blob upload, outbox/cursor worker over live transport. | Offline desktop + phone edits converge under retries, concurrent branches, cursor expiry, and restarts. |
+| H3. Account service & incremental sync | HTTP server API for desktop and Android clients. PostgreSQL tables, RLS, and per-vault write serialization stay on the server. Resumable encrypted blob upload and the outbox/cursor worker run over that API. | Offline desktop + phone edits converge under retries, concurrent branches, cursor expiry, and restarts. |
 | H4. Release gates | Revocation/rotation UX, retention policy, privacy/log audit, independent protocol review (`SA-15`), user-facing recovery kit instructions. | All Section 8 acceptance items checked and recorded; cloud sync enabled only after sign-off. |
 
 **Migration and rollback** — Import files and sidecars into a staging database. Preserve existing stable IDs or persist an old-to-new mapping. Validate counts, parent links, tool associations, attachments and reconstructed prompts. Quarantine malformed entries with redacted diagnostics. Repeat the import to prove idempotency. Keep originals untouched during validation. Document how to export post-cutover changes before rolling back. Avoid two independent active writers. Existing plaintext exports and backups need their own retention decision.

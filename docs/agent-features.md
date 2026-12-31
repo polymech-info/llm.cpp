@@ -542,7 +542,7 @@ when `task_id` is set.
 rendered. Continuity is the last four `turn_pair` rows (`## Recent turns`),
 a short artifact list, session rules, and an optional recall block. Full
 replies stay in the run log until `memory_find`. Facts written by
-`memory_write` without `task_id` go to `default_memory.doc` and are not
+`memory_write` with `scope=global` go to the SQLite document `m.global` and are not
 pasted into the next system prompt, despite the tool's success text.
 
 Eviction (`EvictOldest`) puts those turn pairs in the same 50-slot LRU as

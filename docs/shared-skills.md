@@ -37,7 +37,7 @@ Keep network publish and full skill-creator eval loops out of v1.
 | `turn_pair` items | `agent_memory_artifacts.cpp` — `metadata.user/assistant/tools/tool_calls/context_file_paths` | **Primary** — workflow skeleton (prompt + tool sequence) |
 | Write artifacts | `locator.path` + summary + origin tool | Examples / I/O shapes |
 | Session rules (`instructions`) | synthesized + `memory_write` prefs | Constraints / “when to use” hints |
-| `default_memory.doc` | global prefs | Cross-session habits (later) |
+| Global memory (`m.global`) | global prefs | Cross-session habits (later) |
 | Hybrid recall | `agent_memory_recall.cpp` — BM25 + RRF + pending inject | Find similar past workflows before drafting; **not** the writer |
 
 Ground truth stays session JSON / sidecars. Skill packages are a **derived

@@ -666,7 +666,10 @@ bool list_session_memory_ids(std::vector<std::string>& out, std::string& err)
     std::lock_guard<std::recursive_mutex> lock(session_store_mutex());
     out.clear();
     err.clear();
-    return active_document_store().list_ids(SessionDocumentKind::Memory, {}, out, err);
+    if (!active_document_store().list_ids(SessionDocumentKind::Memory, {}, out, err))
+        return false;
+    std::erase_if(out, is_global_memory_id);
+    return true;
 }
 
 bool try_list_secure_memory_ids(std::vector<std::string>& out, std::string& err)
@@ -893,6 +896,16 @@ bool save_session_memory_document(const std::string& session_id,
     if (reject_unconfigured_encryption(active_options(), err))
         return false;
     return active_document_store().save(memory_key(session_id), document, err);
+}
+
+bool load_global_memory_document(nlohmann::json& out_document, bool& found, std::string& err)
+{
+    return load_session_memory_document(k_global_memory_id, out_document, found, err);
+}
+
+bool save_global_memory_document(const nlohmann::json& document, std::string& err)
+{
+    return save_session_memory_document(k_global_memory_id, document, err);
 }
 
 bool delete_session_sidecars(const std::string& session_id, std::string& err)

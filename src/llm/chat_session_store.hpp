@@ -49,8 +49,17 @@ bool using_secure_storage();
 bool using_sqlite_storage();
 const char* backend_token();
 
-/// Fill `out` with persisted memory-document ids for the active backend.
-/// An empty list is a successful listing. Returns false only when listing fails.
+/// Reserved memory-document id for cross-session user facts (`m.global`).
+inline constexpr const char* k_global_memory_id = "global";
+
+[[nodiscard]] inline bool is_global_memory_id(const std::string& id)
+{
+    return id == k_global_memory_id;
+}
+
+/// Fill `out` with persisted session memory-document ids for the active backend.
+/// The reserved global-memory id is omitted. An empty list is a successful listing.
+/// Returns false only when listing fails.
 bool try_list_secure_memory_ids(std::vector<std::string>& out, std::string& err);
 bool list_session_memory_ids(std::vector<std::string>& out, std::string& err);
 std::filesystem::path store_dir();
@@ -76,6 +85,10 @@ bool load_session_memory_document(const std::string& session_id,
 bool save_session_memory_document(const std::string& session_id,
                                   const nlohmann::json& document,
                                   std::string& err);
+bool load_global_memory_document(nlohmann::json& out_document,
+                                 bool& found,
+                                 std::string& err);
+bool save_global_memory_document(const nlohmann::json& document, std::string& err);
 bool delete_session_memory_document(const std::string& session_id, std::string& err);
 /// Memory, every log, and the session document for one id. Missing documents are fine.
 bool delete_session_sidecars(const std::string& session_id, std::string& err);

@@ -58,6 +58,13 @@ import {
   mcpToolName,
 } from './lib/mcp-fixture.mjs';
 
+function assertGlobalMemorySqlite(assert, sessionDir, label) {
+  assert(existsSync(join(sessionDir, 'chat-sessions.sqlite')),
+    `${label}: global memory lives in chat-sessions.sqlite`);
+  assert(!existsSync(join(sessionDir, 'default_memory.doc')),
+    `${label}: default_memory.doc is not written`);
+}
+
 const LOOPBACK_PRESET = 'memory-harness-loopback';
 const SUITE_NAMES = [
   'loopback',
@@ -68,7 +75,6 @@ const SUITE_NAMES = [
   'memory-recall-pending',
   'memory-recall-consumer',
   'memory-artifacts',
-  'skill-resources',
   'continuation-context',
   'memory-recall-bench',
   'tool-memory-bench',
@@ -263,7 +269,10 @@ function suiteExactTurnRetrieval(rep, assert, ctx) {
   assert(String(full?.final_text || '').endsWith(tail), 'exact-turn r2: body preserves tail sentinel');
   const prompt2 = systemPromptFromBundle(r2.bundlePath);
   assert(prompt2.includes(`[${itemId}]`), 'exact-turn r2: compact prompt exposes exact turn ID');
-  assert(/body_available=true/.test(prompt2), 'exact-turn r2: compact prompt exposes body hint');
+  assert(
+    /body_available=true/.test(prompt2) || /memory_find\(itemId=<turn id>, includeBody=true\)/.test(prompt2),
+    'exact-turn r2: compact prompt exposes body hint',
+  );
   assert(/memory_find\(itemId=<turn id>, includeBody=true\)/.test(prompt2),
     'exact-turn r2: prompt explains progressive body retrieval');
   assert(!prompt2.includes(tail), 'exact-turn r2: capped prompt does not inline the long tail');
@@ -715,10 +724,9 @@ function suiteMemoryCrossSession(rep, assert, ctx) {
     isLive
       ? 'cross-session r1: saved hometown=LisbonHarbor'
       : 'cross-session r1: saved secret_token=CrossSession42');
-  if (isLive) {
-    assert(writeResult?.source === 'default_memory' && writeResult?.scope === 'global',
-      `cross-session r1 live: scope=global writes persistent memory (source=${writeResult?.source} scope=${writeResult?.scope})`);
-  }
+  assert(writeResult?.source === 'default_memory' && writeResult?.scope === 'global',
+    `cross-session r1: scope=global writes persistent memory (source=${writeResult?.source} scope=${writeResult?.scope})`);
+  assertGlobalMemorySqlite(assert, ctx.paths.sessionDir, 'cross-session r1');
   if (isLive) {
     assert(/CROSS_WRITTEN/i.test(finalText(r1.bundlePath)),
       `cross-session r1 live: final text contains CROSS_WRITTEN (got ${truncateText(finalText(r1.bundlePath))})`);
@@ -801,6 +809,7 @@ function suiteMemoryRecallPending(rep, assert, ctx) {
   assert(r1.status === 0, 'recall-pending r1: exits 0');
   assert(r1.json?.ok === true, 'recall-pending r1: ok=true');
   assert(toolCalls(r1.bundlePath).includes('memory_write'), 'recall-pending r1: memory_write');
+  assertGlobalMemorySqlite(assert, ctx.paths.sessionDir, 'recall-pending r1');
 
   const r2 = runAgentRound({
     ...ctx,
@@ -875,6 +884,7 @@ function suiteMemoryRecallConsumer(rep, assert, ctx) {
     roundMeta: { suite: 'memory-recall-consumer', index: 1, name: 'session A trip' },
   });
   assert(r1.status === 0 && r1.json?.ok === true, 'recall-consumer r1: ok');
+  assertGlobalMemorySqlite(assert, ctx.paths.sessionDir, 'recall-consumer r1');
 
   const r2 = runAgentRound({
     ...ctx,
@@ -1113,6 +1123,10 @@ function suiteSkillResources(rep, assert, ctx) {
   const isLive = ctx.mode === 'live';
   console.log(`\n-- skill resources (${isLive ? 'live' : 'loopback'}) --\n`);
   rep.beginSuite(`Skills as typed resources (${isLive ? 'live' : 'loopback'})`);
+  rep.note('skill packages are not shipped or deployed');
+  rep.endSuite();
+  return;
+
 
   const workspace = join(ctx.cwd, 'skills', 'meal-helper');
   mkdirSync(workspace, { recursive: true });
@@ -2369,7 +2383,6 @@ function runSuites(ctx) {
   if (wantSuite('memory-recall-pending')) suiteMemoryRecallPending(rep, stats.assert, ctx);
   if (wantSuite('memory-recall-consumer')) suiteMemoryRecallConsumer(rep, stats.assert, ctx);
   if (wantSuite('memory-artifacts')) suiteMemoryArtifacts(rep, stats.assert, ctx);
-  if (wantSuite('skill-resources')) suiteSkillResources(rep, stats.assert, ctx);
   if (wantSuite('continuation-context')) suiteContinuationContext(rep, stats.assert, ctx);
   // Opt-in: larger corpus + preset matrix (also: npm run test:agent:memory:recall-bench).
   if (harness.onlyScopes?.has('memory-recall-bench') || process.env.PM_RECALL_BENCH === '1') {

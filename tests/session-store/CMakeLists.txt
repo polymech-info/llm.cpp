@@ -4,7 +4,7 @@ project(pm-llm-session-store-test LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-set(PM_DATABASE_BACKEND_POSTGRES OFF CACHE BOOL "" FORCE)
+set(PM_DATABASE_BACKEND_POSTGRES OFF CACHE BOOL "Session-store tests use local SQLite only" FORCE)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../database.cpp"
                  "${CMAKE_CURRENT_BINARY_DIR}/pm-database" EXCLUDE_FROM_ALL)
 

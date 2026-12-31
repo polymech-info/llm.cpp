@@ -9,7 +9,7 @@ Sources live under `src/`. Include root for `"llm/..."`, `"kbot.h"`, and `<liboa
 | Surface | Where | State |
 |---|---|---|
 | Agent loop, planner, memory, skills | `src/llm/agent*.cpp` | Runs inside Tanit and `tanit-cli` |
-| Chat session store | `chat_session_store.cpp`, `sqlite_session_store.cpp` | SQLite documents for transcript, memory, and logs. Desktop, CLI, and Android share this store |
+| Chat session store | `chat_session_store.cpp`, `sqlite_session_store.cpp` | SQLite documents for transcript, session memory, global memory (`m.global`), and logs. Desktop, CLI, and Android share this store |
 | Tool catalog and path-tool dispatch | `tool_catalog.cpp`, `path_tool_catalog.cpp`, `path_tool_executor.cpp`, `src/llm/tools/` | Catalog is shared. Desktop tools stay on the host lists |
 | llama.cpp client | `llama_agent_client.cpp`, `llama_vlm_client.cpp` | Talks to the sibling `lib/llm` tree. This package links it and does not absorb it |
 | Realtime voice | `realtime_voice_agent.cpp`, `realtime_agent_bridge.cpp`, `src/kbot/llm_client_realtime.cpp` | Speech session behind `FEATURE_REALTIME` |
@@ -127,9 +127,12 @@ flowchart LR
 |---|---|---|
 | Transcript | `session` | `t.<session>` |
 | Memory | `session-memory` | `m.<session>` |
+| Global memory | `session-memory` | `m.global` |
 | Log | `session-log` | `l.<session>__<log>` |
 
-Hosts call `save` / `load` / `list_meta` and the memory and log helpers. Android JNI pins `profile/sessions` and uses the same API. Pins, last-id, and the schedule index stay small profile files. Debug dump writes readable JSON: `tanit-security --json session-store dump --out <dir> [--id <id>]`. Design notes: `docs/session-storage-sqlite.md`.
+Hosts call `save` / `load` / `list_meta` and the memory and log helpers. `memory_write` with `scope=global` stores the reserved document `m.global`. Session listing omits that id. Android JNI pins `profile/sessions` and uses the same API. Pins, last-id, and the schedule index stay small profile files. Debug dump writes readable JSON: `tanit-security --json session-store dump --out <dir> [--id <id>]`. Design notes: `docs/session-storage-sqlite.md`.
+
+Desktop and Android CMake set `PM_DATABASE_BACKEND_POSTGRES=OFF`. Clients keep local SQLite and will sync over the HTTP server API. PostgreSQL stays behind that API, in the `pm-database pg` CLI, and later in an in-process agent backend on the server.
 
 ### Tools
 
@@ -138,7 +141,7 @@ Hosts call `save` / `load` / `list_meta` and the memory and log helpers. Android
 | Group | Directory | Notes |
 |---|---|---|
 | Files | `tools/fs`, `tools/commons` | Read, write, search, compose |
-| Memory | `tools/memory` | Session memory tools. Android has its own TU |
+| Memory | `tools/memory` | Session and global memory tools. Desktop and Android compile `MemoryTools.cpp` |
 | Pictures, audio, video | `tools/pictures`, `tools/audio`, `tools/video` | Host pipelines |
 | Browser | `tools/browser_use` | `browser_read`, `browser_find`, `browser_scope`, `browser_click`, `browser_type`, `browser_select`, `browser_batch`, `browser_navigate` |
 | App use | `tools/computer_use` | `app_inspect_dump`, `app_inspect_find`, `app_screenshot`, `app_click`, `app_drag`, `app_type`, `app_hotkey`, `app_open`, `app_close`, `app_batch` |
@@ -273,6 +276,6 @@ Android already compiles an explicit subset (`cmake/android-agent.cmake`), inclu
 1. **Consolidate.** Move `AgentTool` out of the host `constants.hpp`. Install the Tanit provider row and brand identity from the host. Turn `path_tool_executor.cpp` into a registry so browser, computer use, pictures, audio, video, service, sequencer, and search stay host registrations. Then the host source lists can become this package's library without collapsing the chat-plugin split.
 2. **Android.** Keep the in-process subset free of Win32 includes. Keep the LAN client on the desktop server for browser use, app use, and shared folders.
 3. **ESP32 and friends.** Same pairing and option records as the phone when the board is a client. A local loop only for the tools that fit the board.
-4. **Session sync.** Local SQLite is in place on desktop and Android. Next is optional payload encryption, then HTTP sync of those records to PostgreSQL.
+4. **Session sync.** Local SQLite is in place on desktop and Android. Next is optional payload encryption, then HTTP sync through the server API. PostgreSQL stays on the server.
 
 Deeper notes live in `docs/`: `llm-agents.md`, `llm-tools.md`, `browser-use.md`, `browser-use-next.md`, `llm-server.md`, `llama.md`, `realtime.md`, `mcp.md`, `agent-memory-next.md`, `session-storage-sqlite.md`.
