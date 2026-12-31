@@ -429,11 +429,13 @@ void persist_agent_run_log_json(const AgentRunLogWriteOptions& opts, const nlohm
         ? opts.run_id
         : media::path::path_to_utf8(opts.log_path.stem());
 
-    if (chat_sessions::using_secure_storage()) {
+    if (!log_session_id.empty() && !log_id.empty()) {
         std::string log_err;
         (void)chat_sessions::save_session_log_document(log_session_id, log_id, logj, log_err);
-        return;
     }
+
+    if (chat_sessions::using_sqlite_storage())
+        return;
 
     if (opts.log_path.empty())
         return;

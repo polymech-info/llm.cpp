@@ -78,7 +78,7 @@ bool load_default_memory_document(nlohmann::json& out_document, bool& found, std
                                                      : options.root_override;
 
 #if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-    if (options.backend == media::llm::chat_sessions::StoreBackend::SecureStorage) {
+    {
         pm::storage::DocumentLoadPolicy policy;
         policy.allowed_trust = {pm::model::TrustLevel::UserLocal};
         policy.require_encryption =
@@ -143,7 +143,7 @@ bool save_default_memory_document(const nlohmann::json& document, std::string& e
                                                      : options.root_override;
 
 #if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-    if (options.backend == media::llm::chat_sessions::StoreBackend::SecureStorage) {
+    {
         const std::string text = document.dump(2);
         pm::storage::PutDocumentRequest req;
         req.uri = default_memory_uri();

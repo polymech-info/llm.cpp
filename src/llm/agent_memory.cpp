@@ -111,26 +111,17 @@ bool persist_session_locked(const ScheduledTask& t) {
     if (t.id.empty()) return false;
     const std::string fid = sanitize_session_id(t.id);
     if (fid.empty()) return false;
-    if (media::llm::chat_sessions::using_secure_storage()) {
-        nlohmann::json existing;
-        bool found = false;
-        std::string err;
-        // A bad signature or truncated document must stay on disk. Replacing it
-        // with an empty session would look like a valid load on the next turn.
-        if (!media::llm::chat_sessions::load_session_memory_document(fid, existing, found, err)) {
-            logger::error("session persist refused id=" + t.id + " " + err);
-            return false;
-        }
-        if (!media::llm::chat_sessions::save_session_memory_document(fid, serialize_session_task(t), err)) {
-            logger::error("session persist failed id=" + t.id + " " + err);
-            return false;
-        }
-        return true;
+    nlohmann::json existing;
+    bool found = false;
+    std::string err;
+    // A bad signature or truncated document must stay stored. Replacing it
+    // with an empty session would look like a valid load on the next turn.
+    if (!media::llm::chat_sessions::load_session_memory_document(fid, existing, found, err)) {
+        logger::error("session persist refused id=" + t.id + " " + err);
+        return false;
     }
-    const fs::path path = session_file_path_for(fid);
-    if (!atomic_write_json(path, serialize_session_task(t))) {
-        logger::error("session persist failed id=" + t.id
-                      + " path=" + media::path::path_to_utf8(path));
+    if (!media::llm::chat_sessions::save_session_memory_document(fid, serialize_session_task(t), err)) {
+        logger::error("session persist failed id=" + t.id + " " + err);
         return false;
     }
     return true;
@@ -145,39 +136,21 @@ ScheduledTask* try_load_session_into_cache_locked(SessionStore& s, const std::st
     const std::string fid = sanitize_session_id(id);
     if (fid.empty()) return nullptr;
 
-    if (media::llm::chat_sessions::using_secure_storage()) {
-        nlohmann::json j;
-        bool found = false;
-        std::string err;
-        if (!media::llm::chat_sessions::load_session_memory_document(fid, j, found, err)) {
-            logger::error("session load failed id=" + id + " " + err);
-            return nullptr;
-        }
-        if (found) {
-            ScheduledTask t;
-            t.id = id;
-            t.title = "chat-session";
-            deserialize_session_task(j, t);
-            // Don't trust the document's id field over the caller's id.
-            t.id = id;
-
-            auto [ins, _ok] = s.sessions.emplace(id, std::move(t));
-            return &ins->second;
-        }
-    }
-
-    const fs::path path = session_file_path_for(fid);
-    std::error_code ec;
-    if (!fs::exists(path, ec)) return nullptr;
-
     nlohmann::json j;
-    if (!read_json_file(path, j)) return nullptr;
+    bool found = false;
+    std::string err;
+    if (!media::llm::chat_sessions::load_session_memory_document(fid, j, found, err)) {
+        logger::error("session load failed id=" + id + " " + err);
+        return nullptr;
+    }
+    if (!found)
+        return nullptr;
 
     ScheduledTask t;
-    t.id    = id;
+    t.id = id;
     t.title = "chat-session";
     deserialize_session_task(j, t);
-    // Don't trust the file's id field over the caller's id.
+    // Don't trust the document's id field over the caller's id.
     t.id = id;
 
     auto [ins, _ok] = s.sessions.emplace(id, std::move(t));
@@ -566,58 +539,33 @@ void session_append_journal(const std::string& session_id, const nlohmann::json&
     if (session_id.empty()) return;
     try {
     std::lock_guard<std::mutex> lk(journal_mutex());
-    if (media::llm::chat_sessions::using_secure_storage()) {
-        nlohmann::json entries = nlohmann::json::array();
-        nlohmann::json existing;
-        bool found = false;
-        std::string err;
-        if (media::llm::chat_sessions::load_session_log_document(session_id, "journal", existing, found, err) &&
-            found && existing.is_object() && existing.contains("entries") && existing["entries"].is_array()) {
-            entries = existing["entries"];
-        }
-
-        nlohmann::json stamped = entry.is_object() ? entry : nlohmann::json::object();
-        if (!stamped.contains("ts"))
-            stamped["ts"] = now_iso8601();
-        detail::sanitize_json_utf8_strings(stamped);
-        entries.push_back(std::move(stamped));
-        while (entries.size() > pm::llm::k_session_journal_max_entries)
-            entries.erase(entries.begin());
-
-        nlohmann::json doc{
-            {"schema_version", "1"},
-            {"kind", "session_journal"},
-            {"session_id", session_id},
-            {"updated_at", now_iso8601()},
-            {"entries", std::move(entries)},
-        };
-        detail::sanitize_json_utf8_strings(doc);
-        err.clear();
-        (void)media::llm::chat_sessions::save_session_log_document(session_id, "journal", doc, err);
-        return;
+    nlohmann::json entries = nlohmann::json::array();
+    nlohmann::json existing;
+    bool found = false;
+    std::string err;
+    if (media::llm::chat_sessions::load_session_log_document(session_id, "journal", existing, found, err) &&
+        found && existing.is_object() && existing.contains("entries") && existing["entries"].is_array()) {
+        entries = existing["entries"];
     }
-    const fs::path path = session_journal_path_unlocked(session_id);
-    std::error_code ec;
-    fs::create_directories(path.parent_path(), ec);
 
     nlohmann::json stamped = entry.is_object() ? entry : nlohmann::json::object();
     if (!stamped.contains("ts"))
         stamped["ts"] = now_iso8601();
     detail::sanitize_json_utf8_strings(stamped);
+    entries.push_back(std::move(stamped));
+    while (entries.size() > pm::llm::k_session_journal_max_entries)
+        entries.erase(entries.begin());
 
-    {
-        const std::string journal_s = media::path::path_to_utf8(path);
-        std::ofstream out(journal_s.c_str(), std::ios::out | std::ios::app | std::ios::binary);
-        if (!out) {
-#if defined(__ANDROID__)
-            __android_log_print(ANDROID_LOG_ERROR, "pm-chat",
-                                "session journal open failed errno=%d path=%s", errno, journal_s.c_str());
-#endif
-            return;
-        }
-        out << detail::safe_json_dump(stamped) << "\n";
-    }
-    compact_journal_if_needed_unlocked(path);
+    nlohmann::json doc{
+        {"schema_version", "1"},
+        {"kind", "session_journal"},
+        {"session_id", session_id},
+        {"updated_at", now_iso8601()},
+        {"entries", std::move(entries)},
+    };
+    detail::sanitize_json_utf8_strings(doc);
+    err.clear();
+    (void)media::llm::chat_sessions::save_session_log_document(session_id, "journal", doc, err);
     } catch (...) {}
 }
 
@@ -625,28 +573,12 @@ nlohmann::json session_journal_read(const std::string& session_id) {
     nlohmann::json out = nlohmann::json::array();
     if (session_id.empty()) return out;
     std::lock_guard<std::mutex> lk(journal_mutex());
-    if (media::llm::chat_sessions::using_secure_storage()) {
-        nlohmann::json doc;
-        bool found = false;
-        std::string err;
-        if (media::llm::chat_sessions::load_session_log_document(session_id, "journal", doc, found, err) &&
-            found && doc.is_object() && doc.contains("entries") && doc["entries"].is_array()) {
-            return doc["entries"];
-        }
-        return out;
-    }
-    const fs::path path = session_journal_path_unlocked(session_id);
-    std::error_code ec;
-    if (!fs::is_regular_file(path, ec) || ec)
-        return out;
-    std::ifstream in(path, std::ios::in | std::ios::binary);
-    if (!in) return out;
-    std::string ln;
-    while (std::getline(in, ln)) {
-        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
-        if (ln.empty()) continue;
-        try { out.push_back(nlohmann::json::parse(ln)); }
-        catch (...) {} // skip malformed lines (defensive)
+    nlohmann::json doc;
+    bool found = false;
+    std::string err;
+    if (media::llm::chat_sessions::load_session_log_document(session_id, "journal", doc, found, err) &&
+        found && doc.is_object() && doc.contains("entries") && doc["entries"].is_array()) {
+        return doc["entries"];
     }
     return out;
 }
@@ -658,22 +590,8 @@ nlohmann::json session_journal_read(const std::string& session_id) {
 std::vector<std::string> session_list_persisted() {
     std::vector<std::string> out;
     std::string err;
-    if (media::llm::chat_sessions::try_list_secure_memory_ids(out, err)) {
-        if (!err.empty())
-            logger::error("session list failed: " + err);
-        std::sort(out.begin(), out.end());
-        return out;
-    }
-    const fs::path dir = session_store_dir();
-    std::error_code ec;
-    if (dir.empty() || !fs::exists(dir, ec)) return out;
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
-        if (ec) break;
-        if (!entry.is_regular_file(ec)) continue;
-        const fs::path& p = entry.path();
-        if (p.extension() == ".json")
-            out.push_back(media::path::path_to_utf8(p.stem()));
-    }
+    if (!media::llm::chat_sessions::list_session_memory_ids(out, err) || !err.empty())
+        logger::error("session list failed: " + err);
     std::sort(out.begin(), out.end());
     return out;
 }
@@ -693,36 +611,6 @@ bool session_delete(const std::string& session_id) {
     if (!media::llm::chat_sessions::delete_session_sidecars(fid, sidecar_err)) {
         logger::error("session delete documents failed id=" + session_id + " " + sidecar_err);
         return false;
-    }
-    const fs::path dir = session_store_dir();
-    const fs::path path = session_file_path_for(fid);
-    const fs::path journal_path = session_journal_path_unlocked(session_id);
-    std::error_code ec;
-    if (fs::exists(path, ec) && !ec && !fs::remove(path, ec)) {
-        logger::error("session delete failed id=" + session_id + " " + ec.message());
-        return false;
-    }
-    {
-        std::lock_guard<std::mutex> journal_lk(journal_mutex());
-        ec.clear();
-        if (fs::exists(journal_path, ec) && !ec && !fs::remove(journal_path, ec)) {
-            logger::error("session journal delete failed id=" + session_id + " " + ec.message());
-            return false;
-        }
-    }
-    ec.clear();
-    if (fs::is_directory(dir, ec)) {
-        const std::string prefix = fid + ".";
-        for (const auto& entry : fs::directory_iterator(dir, ec)) {
-            if (ec)
-                break;
-            if (!entry.is_regular_file(ec))
-                continue;
-            const std::string name = media::path::path_to_utf8(entry.path().filename());
-            if (name.rfind(prefix, 0) != 0)
-                continue;
-            fs::remove(entry.path(), ec);
-        }
     }
     lk.unlock();
     (void)media::llm::chat_sessions::remove_agent_run_logs(fid);
@@ -761,16 +649,12 @@ bool session_snapshot_save(const std::string& session_id,
     const std::string safe_name = sanitize_session_id(snapshot_name);
     if (safe_name.empty())
         return false;
-    if (media::llm::chat_sessions::using_secure_storage()) {
-        std::string err;
-        if (!media::llm::chat_sessions::save_session_log_document("snapshots", safe_name, snap, err)) {
-            logger::error("snapshot save failed name=" + snapshot_name + " " + err);
-            return false;
-        }
-        return true;
+    std::string err;
+    if (!media::llm::chat_sessions::save_session_log_document("snapshots", safe_name, snap, err)) {
+        logger::error("snapshot save failed name=" + snapshot_name + " " + err);
+        return false;
     }
-    const fs::path snap_path = snapshot_store_dir() / (safe_name + ".json");
-    return atomic_write_json(snap_path, snap);
+    return true;
 }
 
 bool session_snapshot_load(const std::string& snapshot_name,
@@ -785,25 +669,11 @@ bool session_snapshot_load(const std::string& snapshot_name,
         return false;
 
     nlohmann::json snap;
-    if (media::llm::chat_sessions::using_secure_storage()) {
-        bool found = false;
-        std::string err;
-        if (!media::llm::chat_sessions::load_session_log_document("snapshots", safe_name, snap, found, err)
-            || !found || !snap.is_object())
-            return false;
-    } else {
-        const fs::path snap_path = snapshot_store_dir() / (safe_name + ".json");
-        std::error_code ec;
-        if (!fs::exists(snap_path, ec))
-            return false;
-        try {
-            std::ifstream f(snap_path);
-            if (!f.is_open()) return false;
-            snap = nlohmann::json::parse(f);
-        } catch (...) {
-            return false;
-        }
-    }
+    bool found = false;
+    std::string err;
+    if (!media::llm::chat_sessions::load_session_log_document("snapshots", safe_name, snap, found, err)
+        || !found || !snap.is_object())
+        return false;
     if (!snap.is_object() || !snap.contains("memory_state") || !snap["memory_state"].is_object())
         return false;
     out_memory_state = snap["memory_state"];

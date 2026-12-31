@@ -11,8 +11,7 @@
 namespace media::llm::chat_sessions {
 
 enum class StoreBackend {
-    LegacyFiles,
-    SecureStorage,
+    Sqlite,
 };
 
 enum class ProtectionMode {
@@ -30,8 +29,8 @@ struct DeleteResult {
 };
 
 struct StoreOptions {
-    StoreBackend backend = StoreBackend::SecureStorage;
-    ProtectionMode protection = ProtectionMode::Signed;
+    StoreBackend backend = StoreBackend::Sqlite;
+    ProtectionMode protection = ProtectionMode::Plain;
     std::filesystem::path root_override;
     int max_sessions = pm::security::k_session_storage_max_sessions_default;
 };
@@ -47,11 +46,13 @@ struct PruneResult {
 
 StoreOptions active_options();
 bool using_secure_storage();
+bool using_sqlite_storage();
+const char* backend_token();
 
-/// When secure storage is the session backend, fill `out` with memory-document
-/// ids and return true (an empty list is a successful listing). Return false
-/// when the file backend is active so the caller can scan the session directory.
+/// Fill `out` with persisted memory-document ids for the active backend.
+/// An empty list is a successful listing. Returns false only when listing fails.
 bool try_list_secure_memory_ids(std::vector<std::string>& out, std::string& err);
+bool list_session_memory_ids(std::vector<std::string>& out, std::string& err);
 std::filesystem::path store_dir();
 std::filesystem::path session_path(const std::string& id);
 
@@ -91,6 +92,14 @@ bool delete_session_log_document(const std::string& session_id,
                                  const std::string& log_id,
                                  std::string& err);
 
+/// Write readable JSON copies for debugging. `dest_dir/<id>/transcript.json`,
+/// `memory.json`, and `logs/<log>.json`. Encryption stays optional; dump writes
+/// the stored document bytes as JSON.
+bool dump_session(const std::string& session_id,
+                  const std::filesystem::path& dest_dir,
+                  std::string& err);
+bool dump_store(const std::filesystem::path& dest_dir, std::string& err);
+
 struct AgentFinalTextSlice {
     std::string text;
     std::size_t total_bytes = 0;
@@ -106,7 +115,7 @@ struct AgentToolResultSlice {
     bool truncated = false;
 };
 
-/// Resolve a trusted turn-pair log locator through secure session storage,
+/// Resolve a trusted turn-pair log locator through session storage,
 /// falling back to its runner-written JSON path, then return a bounded slice
 /// of result.final_text. Missing/deleted logs report found=false without error.
 bool load_agent_final_text(const std::string& session_id,

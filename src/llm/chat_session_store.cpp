@@ -1,4 +1,6 @@
 #include "llm/chat_session_store.hpp"
+#include "llm/session_document_store.hpp"
+#include "llm/sqlite_session_store.hpp"
 #include "json/json_utils.hpp"
 
 #include "constants.hpp"
@@ -9,16 +11,13 @@
 #include "policy/app_policy.hpp"
 #include "security/security_defaults.hpp"
 
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-#include "model/resource_schema.hpp"
-#include "storage/secure_storage.hpp"
-#endif
-
 #include <algorithm>
 #include <chrono>
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <system_error>
 #include "fs/path_sanitizer.hpp"
@@ -119,6 +118,8 @@ std::vector<std::filesystem::path> collect_agent_log_paths(const nlohmann::json&
 
 using media::strutil::lower_ascii;
 
+SessionDocumentStore& active_document_store();
+
 bool env_is(const char* name, const char* expected)
 {
     const char* value = std::getenv(name);
@@ -151,175 +152,30 @@ std::string safe_uri_segment(const std::string& value)
     return out.empty() ? "session" : out;
 }
 
-std::string session_uri(const std::string& id)
-{
-    return "pm://session/" + safe_uri_segment(agent::sanitize_session_id(id));
-}
-
-std::string session_memory_uri(const std::string& id)
-{
-    return "pm://session-memory/" + safe_uri_segment(agent::sanitize_session_id(id));
-}
-
-std::string session_log_uri(const std::string& session_id, const std::string& log_id)
-{
-    return "pm://session-log/" + safe_uri_segment(agent::sanitize_session_id(session_id))
-        + "__" + safe_uri_segment(agent::sanitize_session_id(log_id));
-}
-
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-pm::storage::StoragePaths secure_paths(const StoreOptions& options)
-{
-    const std::filesystem::path root = options.root_override.empty()
-        ? agent::session_store_dir()
-        : options.root_override;
-    return pm::storage::resolve_storage_paths(root);
-}
-
-bool secure_plaintext_allowed(const StoreOptions& options)
-{
-    return options.protection == ProtectionMode::Plain ||
-           options.protection == ProtectionMode::Signed;
-}
-
-bool secure_load_session(const StoreOptions& options,
-                         const std::string& id,
-                         nlohmann::json& out_session,
-                         std::string& err)
-{
-    out_session = nullptr;
-    pm::storage::DocumentLoadPolicy policy;
-    policy.allowed_trust = {pm::model::TrustLevel::UserLocal};
-    policy.require_encryption =
-        options.protection == ProtectionMode::Encrypted ||
-        options.protection == ProtectionMode::EncryptedWithUserPresence;
-    policy.require_signature = options.protection != ProtectionMode::Plain;
-    policy.allow_vendor_seed_plaintext = secure_plaintext_allowed(options);
-    const auto r = pm::storage::load_document(secure_paths(options), session_uri(id), policy);
-    if (!r.ok) {
-        if (r.error.rfind("document not found:", 0) == 0)
-            return true;
-        err = r.error;
-        return false;
-    }
-    try {
-        out_session = media::json::try_parse(std::string_view(
-            reinterpret_cast<const char*>(r.document.data.data()),
-            r.document.data.size()));
-    } catch (...) {
-        out_session = nullptr;
-    }
-    if (!out_session.is_object()) {
-        err = "invalid secure chat session json";
-        out_session = nullptr;
-        return false;
-    }
-    return true;
-}
-
-bool secure_load_json_document(const StoreOptions& options,
-                               const std::string& uri,
-                               nlohmann::json& out_document,
-                               bool& found,
-                               std::string& err)
-{
-    found = false;
-    out_document = nullptr;
-    pm::storage::DocumentLoadPolicy policy;
-    policy.allowed_trust = {pm::model::TrustLevel::UserLocal};
-    policy.require_encryption =
-        options.protection == ProtectionMode::Encrypted ||
-        options.protection == ProtectionMode::EncryptedWithUserPresence;
-    policy.require_signature = options.protection != ProtectionMode::Plain;
-    policy.allow_vendor_seed_plaintext = secure_plaintext_allowed(options);
-    const auto r = pm::storage::load_document(secure_paths(options), uri, policy);
-    if (!r.ok) {
-        if (r.error.rfind("document not found:", 0) == 0)
-            return true;
-        err = r.error;
-        return false;
-    }
-    found = true;
-    try {
-        out_document = media::json::try_parse(std::string_view(
-            reinterpret_cast<const char*>(r.document.data.data()),
-            r.document.data.size()));
-    } catch (...) {
-        out_document = nullptr;
-    }
-    if (!out_document.is_object() && !out_document.is_array()) {
-        err = "invalid secure session sidecar json";
-        out_document = nullptr;
-        return false;
-    }
-    return true;
-}
-
-bool secure_save_json_document(const StoreOptions& options,
-                               const std::string& uri,
-                               pm::model::ResourceType type,
-                               const nlohmann::json& document,
-                               std::string& err)
-{
-    const std::string text = media::llm::agent::detail::safe_json_dump(document, 2);
-    pm::storage::PutDocumentRequest req;
-    req.uri = uri;
-    req.type = type;
-    req.trust = pm::model::TrustLevel::UserLocal;
-    req.version = "1";
-    req.provider = pm::brand::k_app_id_u8;
-    req.encrypt = !secure_plaintext_allowed(options);
-    req.allow_plaintext_seed = secure_plaintext_allowed(options);
-    req.data.assign(text.begin(), text.end());
-    const auto r = pm::storage::put_document(secure_paths(options), req);
-    if (!r.ok) {
-        err = r.error;
-        return false;
-    }
-    if (options.protection != ProtectionMode::Plain) {
-        const auto signed_doc = pm::storage::sign_document(secure_paths(options), req.uri);
-        if (!signed_doc.ok) {
-            err = signed_doc.error;
-            return false;
-        }
-    }
-    return true;
-}
-
-bool secure_save_session(const StoreOptions& options,
-                         const nlohmann::json& session,
-                         std::string& err)
-{
-    const std::string id = session.value("id", std::string{});
-    if (id.empty()) {
-        err = "missing session.id";
-        return false;
-    }
-    return secure_save_json_document(options, session_uri(id), pm::model::ResourceType::SessionTranscript, session, err);
-}
-#endif
-
-bool secure_backend_requested(const StoreOptions& options)
-{
-    return options.backend == StoreBackend::SecureStorage;
-}
-
 void apply_backend_token(StoreOptions& options, const std::string& token)
 {
-    const std::string value = lower_ascii(token);
-    if (value == "secure-storage" || value == "secure")
-        options.backend = StoreBackend::SecureStorage;
-#if defined(FEATURE_COMMAND_TEST) && FEATURE_COMMAND_TEST
-    else if (value == "legacy-files" || value == "legacy" || value == "files")
-        options.backend = StoreBackend::LegacyFiles;
-#endif
+    (void)token;
+    options.backend = StoreBackend::Sqlite;
 }
 
 void apply_settings_backend_token(StoreOptions& options, const std::string& token)
 {
-    const std::string value = lower_ascii(token);
-    if (value == "secure-storage" || value == "secure")
-        options.backend = StoreBackend::SecureStorage;
+    (void)token;
+    options.backend = StoreBackend::Sqlite;
+}
+
+bool encryption_required(const StoreOptions& options)
+{
+    return options.protection == ProtectionMode::Encrypted
+        || options.protection == ProtectionMode::EncryptedWithUserPresence;
+}
+
+bool reject_unconfigured_encryption(const StoreOptions& options, std::string& err)
+{
+    if (!encryption_required(options))
+        return false;
+    err = "session encryption is required but the SQLite codec is not configured";
+    return true;
 }
 
 void apply_protection_token(StoreOptions& options, const std::string& token)
@@ -375,9 +231,9 @@ void apply_settings_options(StoreOptions& options)
 void apply_managed_policy_options(StoreOptions& options)
 {
 #if defined(FEATURE_WINDOWS_GPO) && FEATURE_WINDOWS_GPO
-    // Managed policy only narrows/redirects the secure store. It never enables
-    // legacy files or plaintext session storage.
-    options.backend = StoreBackend::SecureStorage;
+    // Managed policy keeps the SQLite store. Encryption stays optional unless
+    // policy requires it; a missing codec then fails closed on save.
+    options.backend = StoreBackend::Sqlite;
 
     const std::string root = pm::policy::policy_session_storage_root();
     if (!root.empty())
@@ -548,42 +404,40 @@ void collect_related_session_ids_from_disk(const std::string& chat_session_id,
     }
 }
 
-void collect_related_session_ids_from_secure_logs(const std::string& chat_session_id,
-                                                  std::set<std::string>& out)
+void collect_related_session_ids_from_store_logs(const std::string& chat_session_id,
+                                                 std::set<std::string>& out)
 {
-    if (chat_session_id.empty() || !using_secure_storage())
+    if (chat_session_id.empty())
         return;
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-    const StoreOptions options = active_options();
-    const auto docs = pm::storage::list_documents(secure_paths(options));
-    if (!docs.ok)
+    std::vector<std::string> owners;
+    std::string err;
+    if (!active_document_store().list_ids(SessionDocumentKind::Transcript, {}, owners, err))
         return;
-    const std::string prefix = "pm://session-log/";
-    for (const auto& meta : docs.items) {
-        if (meta.uri.rfind(prefix, 0) != 0)
-            continue;
-        const std::string rest = meta.uri.substr(prefix.size());
-        const auto split = rest.find("__");
-        if (split == std::string::npos || split == 0 || split + 2 >= rest.size())
-            continue;
-        const std::string owner_id = rest.substr(0, split);
-        const std::string log_id = rest.substr(split + 2);
-        nlohmann::json document;
-        bool found = false;
-        std::string err;
-        if (!load_session_log_document(owner_id, log_id, document, found, err) || !found)
-            continue;
-        if (owner_id == chat_session_id || agent_log_belongs_to_session(document, chat_session_id)) {
-            out.insert(owner_id);
-            collect_session_ids_from_agent_log(document, chat_session_id, out);
-            const std::string agent_sid = json_object_string(document, "agent", "session_id");
-            if (!agent_sid.empty())
-                out.insert(agent_sid);
+    std::vector<std::string> memory_ids;
+    if (active_document_store().list_ids(SessionDocumentKind::Memory, {}, memory_ids, err)) {
+        for (const auto& id : memory_ids) {
+            if (std::find(owners.begin(), owners.end(), id) == owners.end())
+                owners.push_back(id);
         }
     }
-#else
-    (void)out;
-#endif
+    for (const auto& owner_id : owners) {
+        std::vector<std::string> logs;
+        if (!active_document_store().list_ids(SessionDocumentKind::Log, owner_id, logs, err))
+            continue;
+        for (const auto& log_id : logs) {
+            nlohmann::json document;
+            bool found = false;
+            if (!load_session_log_document(owner_id, log_id, document, found, err) || !found)
+                continue;
+            if (owner_id == chat_session_id || agent_log_belongs_to_session(document, chat_session_id)) {
+                out.insert(owner_id);
+                collect_session_ids_from_agent_log(document, chat_session_id, out);
+                const std::string agent_sid = json_object_string(document, "agent", "session_id");
+                if (!agent_sid.empty())
+                    out.insert(agent_sid);
+            }
+        }
+    }
 }
 
 std::set<std::string> collect_related_session_ids(const std::string& chat_session_id,
@@ -595,7 +449,7 @@ std::set<std::string> collect_related_session_ids(const std::string& chat_sessio
     if (!agent_task_id.empty())
         out.insert(agent_task_id);
     collect_related_session_ids_from_disk(chat_session_id, out);
-    collect_related_session_ids_from_secure_logs(chat_session_id, out);
+    collect_related_session_ids_from_store_logs(chat_session_id, out);
     return out;
 }
 
@@ -661,21 +515,107 @@ void copy_agent_session_into_default_store(const std::string& session_id,
     try {
         const std::filesystem::path src =
             media::path::path_from_utf8(source_session_dir) / (session_id + ".json");
-        const std::filesystem::path dst = agent::session_store_dir() / (session_id + ".json");
-        std::error_code ec;
-        if (std::filesystem::equivalent(src, dst, ec) && !ec)
+        nlohmann::json document;
+        if (!read_json_file(src, document) || !document.is_object())
             return;
-        ec.clear();
-        if (!std::filesystem::exists(src, ec) || ec)
+        nlohmann::json existing;
+        bool found = false;
+        std::string err;
+        if (load_session_memory_document(session_id, existing, found, err) && found)
             return;
-        ec.clear();
-        std::filesystem::create_directories(dst.parent_path(), ec);
-        if (ec) return;
-        ec.clear();
-        if (!std::filesystem::exists(dst, ec))
-            std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing, ec);
+        (void)save_session_memory_document(session_id, document, err);
     } catch (...) {
     }
+}
+
+class UnavailableSessionStore final : public SessionDocumentStore {
+public:
+    explicit UnavailableSessionStore(std::string reason) : reason_(std::move(reason)) {}
+    const char* backend_name() const noexcept override { return "unavailable"; }
+    bool load(const SessionDocumentKey&, nlohmann::json& out, bool& found, std::string& err) override
+    {
+        out = nullptr;
+        found = false;
+        err = reason_;
+        return false;
+    }
+    bool save(const SessionDocumentKey&, const nlohmann::json&, std::string& err) override
+    {
+        err = reason_;
+        return false;
+    }
+    bool remove(const SessionDocumentKey&, std::string& err) override
+    {
+        err = reason_;
+        return false;
+    }
+    bool list_ids(SessionDocumentKind, const std::string&, std::vector<std::string>& out, std::string& err) override
+    {
+        out.clear();
+        err = reason_;
+        return false;
+    }
+    bool remove_session(const std::string&, std::string& err) override
+    {
+        err = reason_;
+        return false;
+    }
+
+private:
+    std::string reason_;
+};
+
+std::filesystem::path sqlite_db_path(const StoreOptions& options)
+{
+    const auto root = options.root_override.empty() ? agent::session_store_dir() : options.root_override;
+    return root / "chat-sessions.sqlite";
+}
+
+std::string store_cache_key(const StoreOptions& options)
+{
+    return std::to_string(static_cast<int>(options.backend)) + "|"
+        + std::to_string(static_cast<int>(options.protection)) + "|"
+        + media::path::path_to_utf8(options.root_override) + "|"
+        + media::path::path_to_utf8(agent::session_store_dir());
+}
+
+std::unique_ptr<SessionDocumentStore> make_document_store(const StoreOptions& options)
+{
+#if defined(PM_LLM_WITH_DATABASE) && PM_LLM_WITH_DATABASE
+    return std::make_unique<SqliteSessionStore>(sqlite_db_path(options));
+#else
+    (void)options;
+    return std::make_unique<UnavailableSessionStore>("sqlite session storage is not compiled in");
+#endif
+}
+
+struct DocumentStoreCache {
+    std::recursive_mutex mutex;
+    std::string key;
+    std::unique_ptr<SessionDocumentStore> store;
+};
+
+DocumentStoreCache& document_store_cache()
+{
+    static DocumentStoreCache cache;
+    return cache;
+}
+
+SessionDocumentStore& active_document_store()
+{
+    auto& cache = document_store_cache();
+    const StoreOptions options = active_options();
+    const std::string key = store_cache_key(options);
+    if (!cache.store || cache.key != key) {
+        cache.store = make_document_store(options);
+        cache.key = key;
+    }
+    return *cache.store;
+}
+
+std::recursive_mutex& session_store_mutex()
+{
+    return document_store_cache().mutex;
 }
 
 } // namespace
@@ -708,53 +648,41 @@ StoreOptions active_options()
 
 bool using_secure_storage()
 {
-    return active_options().backend == StoreBackend::SecureStorage;
+    return false;
+}
+
+bool using_sqlite_storage()
+{
+    return true;
+}
+
+const char* backend_token()
+{
+    return "sqlite";
+}
+
+bool list_session_memory_ids(std::vector<std::string>& out, std::string& err)
+{
+    std::lock_guard<std::recursive_mutex> lock(session_store_mutex());
+    out.clear();
+    err.clear();
+    return active_document_store().list_ids(SessionDocumentKind::Memory, {}, out, err);
 }
 
 bool try_list_secure_memory_ids(std::vector<std::string>& out, std::string& err)
 {
-    out.clear();
-    err.clear();
-    if (!using_secure_storage())
-        return false;
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-    const StoreOptions options = active_options();
-    const auto docs = pm::storage::list_documents(secure_paths(options));
-    if (!docs.ok) {
-        err = docs.error;
-        return true;
-    }
-    const std::string prefix = "pm://session-memory/";
-    for (const auto& meta : docs.items) {
-        if (meta.type != pm::model::ResourceType::SessionMemory)
-            continue;
-        if (meta.uri.rfind(prefix, 0) != 0)
-            continue;
-        const std::string id = meta.uri.substr(prefix.size());
-        if (!id.empty())
-            out.push_back(id);
-    }
-    return true;
-#else
-    err = "secure storage feature is disabled";
-    return true;
-#endif
+    return list_session_memory_ids(out, err);
 }
 
 std::filesystem::path store_dir()
 {
-    const StoreOptions options = active_options();
-    if (secure_backend_requested(options))
-        return options.root_override.empty() ? agent::session_store_dir() : options.root_override;
-    auto dir = agent::session_store_dir() / "chat-web";
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    return dir;
+    return sqlite_db_path(active_options()).parent_path();
 }
 
 std::filesystem::path session_path(const std::string& id)
 {
-    return store_dir() / (agent::sanitize_session_id(id) + ".json");
+    (void)id;
+    return sqlite_db_path(active_options());
 }
 
 nlohmann::json meta_row(const nlohmann::json& session)
@@ -769,47 +697,18 @@ nlohmann::json meta_row(const nlohmann::json& session)
 
 std::vector<nlohmann::json> list_meta(std::string& err)
 {
+    std::lock_guard<std::recursive_mutex> lock(session_store_mutex());
     err.clear();
     std::vector<nlohmann::json> out;
     const StoreOptions options = active_options();
-    if (secure_backend_requested(options)) {
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-        const auto r = pm::storage::list_documents(secure_paths(options));
-        if (!r.ok) {
-            err = r.error;
-            return out;
-        }
-        for (const auto& meta : r.items) {
-            if (meta.type != pm::model::ResourceType::SessionTranscript)
-                continue;
-            nlohmann::json session;
-            std::string load_err;
-            const std::string id = meta.uri.rfind("pm://session/", 0) == 0
-                ? meta.uri.substr(std::string("pm://session/").size())
-                : std::string{};
-            if (!id.empty() && secure_load_session(options, id, session, load_err) && session.is_object())
-                out.push_back(meta_row(session));
-        }
-        std::sort(out.begin(), out.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
-            return json_i64(a, "updatedAt") > json_i64(b, "updatedAt");
-        });
-        if (static_cast<int>(out.size()) > options.max_sessions)
-            out.resize(options.max_sessions);
+    std::vector<std::string> ids;
+    if (!active_document_store().list_ids(SessionDocumentKind::Transcript, {}, ids, err))
         return out;
-#else
-        err = "secure session storage is not compiled in";
-        return out;
-#endif
-    }
-    std::error_code ec;
-    const auto dir = store_dir();
-    if (!std::filesystem::is_directory(dir, ec) || ec)
-        return out;
-    for (std::filesystem::directory_iterator it(dir, ec), end; it != end && !ec; it.increment(ec)) {
-        if (!it->is_regular_file(ec) || it->path().extension() != ".json")
-            continue;
+    for (const auto& id : ids) {
         nlohmann::json session;
-        if (read_json_file(it->path(), session) && session.is_object())
+        bool found = false;
+        std::string load_err;
+        if (active_document_store().load(transcript_key(id), session, found, load_err) && found && session.is_object())
             out.push_back(meta_row(session));
     }
     std::sort(out.begin(), out.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
@@ -822,34 +721,24 @@ std::vector<nlohmann::json> list_meta(std::string& err)
 
 bool load(const std::string& id, nlohmann::json& out_session, std::string& err)
 {
+    std::lock_guard<std::recursive_mutex> lock(session_store_mutex());
     err.clear();
     out_session = nullptr;
     if (id.empty()) {
         err = "missing id";
         return false;
     }
-    const StoreOptions options = active_options();
-    if (secure_backend_requested(options)) {
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-        return secure_load_session(options, id, out_session, err);
-#else
-        err = "secure session storage is not compiled in";
+    bool found = false;
+    if (!active_document_store().load(transcript_key(id), out_session, found, err))
         return false;
-#endif
-    }
-    const auto path = session_path(id);
-    if (!std::filesystem::exists(path))
-        return true;
-    if (!read_json_file(path, out_session) || !out_session.is_object()) {
-        err = "invalid chat session json";
+    if (!found)
         out_session = nullptr;
-        return false;
-    }
     return true;
 }
 
 bool save(const nlohmann::json& session, std::string& err)
 {
+    std::lock_guard<std::recursive_mutex> lock(session_store_mutex());
     err.clear();
     if (!session.is_object()) {
         err = "missing session";
@@ -860,25 +749,19 @@ bool save(const nlohmann::json& session, std::string& err)
         err = "missing session.id";
         return false;
     }
+    if (reject_unconfigured_encryption(active_options(), err))
+        return false;
     nlohmann::json merged = session;
     nlohmann::json existing;
+    bool found = false;
     std::string load_err;
-    if (load(id, existing, load_err) && existing.is_object()) {
+    if (active_document_store().load(transcript_key(id), existing, found, load_err) && found && existing.is_object()) {
         if (!merged.contains("agent_task_id") && existing.contains("agent_task_id"))
             merged["agent_task_id"] = existing["agent_task_id"];
         if (!merged.contains("agent_log_paths") && existing.contains("agent_log_paths"))
             merged["agent_log_paths"] = existing["agent_log_paths"];
     }
-    const StoreOptions options = active_options();
-    if (secure_backend_requested(options)) {
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-        return secure_save_session(options, merged, err);
-#else
-        err = "secure session storage is not compiled in";
-        return false;
-#endif
-    }
-    return atomic_write_json(session_path(id), merged, err);
+    return active_document_store().save(transcript_key(id), merged, err);
 }
 
 bool merge_host_fields(const std::string& id, const nlohmann::json& patch, std::string& err)
@@ -945,33 +828,19 @@ DeleteResult remove(const std::string& id, std::string& err)
     }
     const std::set<std::string> related_ids =
         collect_related_session_ids(id, result.agent_task_id);
-    std::error_code ec;
-    const StoreOptions options = active_options();
-    if (secure_backend_requested(options)) {
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-        const auto deleted = pm::storage::delete_document(secure_paths(options), session_uri(id));
-        result.removed = deleted.ok;
-        if (!deleted.ok && deleted.error.rfind("document not found:", 0) != 0)
-            err = deleted.error;
-#else
-        err = "secure session storage is not compiled in";
-#endif
-    } else {
-        const auto path = session_path(id);
-        result.removed = std::filesystem::remove(path, ec);
-        if (!result.removed && !std::filesystem::exists(path)) {
-            result.removed = true;
-            ec.clear();
-        } else if (ec) {
-            err = ec.message();
-        }
+    std::lock_guard<std::recursive_mutex> lock(session_store_mutex());
+    nlohmann::json existing;
+    bool found = false;
+    std::string load_err;
+    if (!active_document_store().load(transcript_key(id), existing, found, load_err)) {
+        err = load_err;
+        return result;
     }
+    if (!active_document_store().remove(transcript_key(id), err))
+        return result;
+    result.removed = true;
     // A missing transcript still leaves memory, logs, and run folders behind.
     // Keep cleaning those even when the visible session document is already gone.
-    if (!result.removed && err.empty() && secure_backend_requested(options))
-        result.removed = true;
-    if (!err.empty())
-        return result;
 
     for (const auto& path : agent_log_paths) {
         std::string log_err;
@@ -1003,85 +872,38 @@ bool load_session_memory_document(const std::string& session_id,
                                   bool& found,
                                   std::string& err)
 {
+    std::lock_guard<std::recursive_mutex> lock(session_store_mutex());
     err.clear();
     found = false;
     out_document = nullptr;
     if (session_id.empty()) return true;
-    const StoreOptions options = active_options();
-    if (!secure_backend_requested(options)) {
-        err = "secure session storage is not active";
-        return false;
-    }
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-    return secure_load_json_document(options, session_memory_uri(session_id), out_document, found, err);
-#else
-    err = "secure storage feature is disabled";
-    return false;
-#endif
+    return active_document_store().load(memory_key(session_id), out_document, found, err);
 }
 
 bool save_session_memory_document(const std::string& session_id,
                                   const nlohmann::json& document,
                                   std::string& err)
 {
+    std::lock_guard<std::recursive_mutex> lock(session_store_mutex());
     err.clear();
     if (session_id.empty()) {
         err = "missing session id";
         return false;
     }
-    const StoreOptions options = active_options();
-    if (!secure_backend_requested(options)) {
-        err = "secure session storage is not active";
+    if (reject_unconfigured_encryption(active_options(), err))
         return false;
-    }
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-    return secure_save_json_document(options,
-                                     session_memory_uri(session_id),
-                                     pm::model::ResourceType::SessionMemory,
-                                     document,
-                                     err);
-#else
-    err = "secure storage feature is disabled";
-    return false;
-#endif
+    return active_document_store().save(memory_key(session_id), document, err);
 }
 
 bool delete_session_sidecars(const std::string& session_id, std::string& err)
 {
+    std::lock_guard<std::recursive_mutex> lock(session_store_mutex());
     err.clear();
     const std::string id = safe_uri_segment(agent::sanitize_session_id(session_id));
     if (id.empty() || id == "session")
         return true;
-    const std::string memory_uri = "pm://session-memory/" + id;
-    const std::string session_uri_s = "pm://session/" + id;
-    const std::string log_prefix = "pm://session-log/" + id + "__";
-    const std::string artifact_prefix = "pm://session-artifact/" + id;
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-    if (using_secure_storage()) {
-        const StoreOptions options = active_options();
-        const auto paths = secure_paths(options);
-        const auto docs = pm::storage::list_documents(paths);
-        if (docs.ok) {
-            for (const auto& meta : docs.items) {
-                const bool mine = meta.uri == memory_uri || meta.uri == session_uri_s
-                    || meta.uri.rfind(log_prefix, 0) == 0
-                    || meta.uri.rfind(artifact_prefix, 0) == 0;
-                if (!mine)
-                    continue;
-                const auto deleted = pm::storage::delete_document(paths, meta.uri);
-                if (!deleted.ok && deleted.error.rfind("document not found:", 0) != 0) {
-                    err = deleted.error;
-                    return false;
-                }
-            }
-        }
-    }
-#else
-    (void)memory_uri;
-    (void)session_uri_s;
-    (void)log_prefix;
-    (void)artifact_prefix;
-#endif
+    if (!active_document_store().remove_session(id, err))
+        return false;
     const std::filesystem::path documents = agent::session_store_dir() / "resources" / "documents";
     std::error_code ec;
     if (std::filesystem::is_directory(documents, ec)) {
@@ -1108,21 +930,10 @@ bool delete_session_sidecars(const std::string& session_id, std::string& err)
 
 bool delete_session_memory_document(const std::string& session_id, std::string& err)
 {
+    std::lock_guard<std::recursive_mutex> lock(session_store_mutex());
     err.clear();
     if (session_id.empty()) return true;
-    const StoreOptions options = active_options();
-    if (!secure_backend_requested(options)) return true;
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-    const auto deleted = pm::storage::delete_document(secure_paths(options), session_memory_uri(session_id));
-    if (!deleted.ok && deleted.error.rfind("document not found:", 0) != 0) {
-        err = deleted.error;
-        return false;
-    }
-    return true;
-#else
-    err = "secure storage feature is disabled";
-    return false;
-#endif
+    return active_document_store().remove(memory_key(session_id), err);
 }
 
 bool load_session_log_document(const std::string& session_id,
@@ -1131,21 +942,12 @@ bool load_session_log_document(const std::string& session_id,
                                bool& found,
                                std::string& err)
 {
+    std::lock_guard<std::recursive_mutex> lock(session_store_mutex());
     err.clear();
     found = false;
     out_document = nullptr;
     if (session_id.empty() || log_id.empty()) return true;
-    const StoreOptions options = active_options();
-    if (!secure_backend_requested(options)) {
-        err = "secure session storage is not active";
-        return false;
-    }
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-    return secure_load_json_document(options, session_log_uri(session_id, log_id), out_document, found, err);
-#else
-    err = "secure storage feature is disabled";
-    return false;
-#endif
+    return active_document_store().load(log_key(session_id, log_id), out_document, found, err);
 }
 
 bool load_agent_final_text(const std::string& session_id,
@@ -1324,47 +1126,51 @@ bool save_session_log_document(const std::string& session_id,
                                const nlohmann::json& document,
                                std::string& err)
 {
+    std::lock_guard<std::recursive_mutex> lock(session_store_mutex());
     err.clear();
     if (session_id.empty() || log_id.empty()) {
         err = "missing session/log id";
         return false;
     }
-    const StoreOptions options = active_options();
-    if (!secure_backend_requested(options)) {
-        err = "secure session storage is not active";
+    if (reject_unconfigured_encryption(active_options(), err))
+        return false;
+    return active_document_store().save(log_key(session_id, log_id), document, err);
+}
+
+bool dump_session(const std::string& session_id,
+                  const std::filesystem::path& dest_dir,
+                  std::string& err)
+{
+    std::lock_guard<std::recursive_mutex> lock(session_store_mutex());
+    err.clear();
+    auto* sqlite = dynamic_cast<SqliteSessionStore*>(&active_document_store());
+    if (!sqlite) {
+        err = "sqlite session storage is not active";
         return false;
     }
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-    return secure_save_json_document(options,
-                                     session_log_uri(session_id, log_id),
-                                     pm::model::ResourceType::SessionLog,
-                                     document,
-                                     err);
-#else
-    err = "secure storage feature is disabled";
-    return false;
-#endif
+    return sqlite->dump_session(session_id, dest_dir, err);
+}
+
+bool dump_store(const std::filesystem::path& dest_dir, std::string& err)
+{
+    std::lock_guard<std::recursive_mutex> lock(session_store_mutex());
+    err.clear();
+    auto* sqlite = dynamic_cast<SqliteSessionStore*>(&active_document_store());
+    if (!sqlite) {
+        err = "sqlite session storage is not active";
+        return false;
+    }
+    return sqlite->dump_all(dest_dir, err);
 }
 
 bool delete_session_log_document(const std::string& session_id,
                                  const std::string& log_id,
                                  std::string& err)
 {
+    std::lock_guard<std::recursive_mutex> lock(session_store_mutex());
     err.clear();
     if (session_id.empty() || log_id.empty()) return true;
-    const StoreOptions options = active_options();
-    if (!secure_backend_requested(options)) return true;
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-    const auto deleted = pm::storage::delete_document(secure_paths(options), session_log_uri(session_id, log_id));
-    if (!deleted.ok && deleted.error.rfind("document not found:", 0) != 0) {
-        err = deleted.error;
-        return false;
-    }
-    return true;
-#else
-    err = "secure storage feature is disabled";
-    return false;
-#endif
+    return active_document_store().remove(log_key(session_id, log_id), err);
 }
 
 bool seed_from_agent_session(const std::string& session_id,
@@ -1408,7 +1214,7 @@ nlohmann::json query_store(std::string& err)
 {
     err.clear();
     nlohmann::json out{
-        {"backend", using_secure_storage() ? "secure-storage" : "legacy-files"},
+        {"backend", backend_token()},
         {"root", media::path::path_to_generic_utf8(store_dir())},
         {"sessions", nlohmann::json::array()},
         {"sidecars", nlohmann::json::array()},
@@ -1440,35 +1246,19 @@ nlohmann::json query_store(std::string& err)
         }
     };
 
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-    if (using_secure_storage()) {
-        const StoreOptions options = active_options();
-        const auto docs = pm::storage::list_documents(secure_paths(options));
-        if (docs.ok) {
-            for (const auto& meta : docs.items) {
-                if (meta.type != pm::model::ResourceType::SessionMemory &&
-                    meta.type != pm::model::ResourceType::SessionLog &&
-                    meta.type != pm::model::ResourceType::SessionArtifact)
-                    continue;
-                nlohmann::json row = pm::model::resource_meta_to_json(meta);
-                out["sidecars"].push_back(row);
-                if (meta.type == pm::model::ResourceType::SessionMemory) {
-                    nlohmann::json doc;
-                    bool found = false;
-                    std::string load_err;
-                    const std::string id = meta.uri.rfind("pm://session-memory/", 0) == 0
-                        ? meta.uri.substr(std::string("pm://session-memory/").size())
-                        : std::string{};
-                    if (!id.empty() &&
-                        secure_load_json_document(options, meta.uri, doc, found, load_err) &&
-                        found && doc.is_object()) {
-                        collect_memory_state(id, doc.value("memory_state", nlohmann::json::object()));
-                    }
-                }
-            }
+    std::vector<std::string> memory_ids;
+    std::string memory_err;
+    if (list_session_memory_ids(memory_ids, memory_err)) {
+        for (const auto& id : memory_ids) {
+            nlohmann::json doc;
+            bool found = false;
+            std::string load_err;
+            if (!load_session_memory_document(id, doc, found, load_err) || !found || !doc.is_object())
+                continue;
+            out["sidecars"].push_back({{"id", id}, {"kind", "session-memory"}});
+            collect_memory_state(id, doc.value("memory_state", nlohmann::json::object()));
         }
     }
-#endif
 
     const auto metas = list_meta(err);
     if (!err.empty())
@@ -1476,6 +1266,8 @@ nlohmann::json query_store(std::string& err)
     for (const auto& meta : metas) {
         const std::string id = meta.value("id", std::string{});
         if (id.empty()) continue;
+        if (std::find(memory_ids.begin(), memory_ids.end(), id) == memory_ids.end())
+            memory_ids.push_back(id);
         nlohmann::json session;
         std::string load_err;
         if (!load(id, session, load_err) || !session.is_object())
@@ -1496,6 +1288,17 @@ nlohmann::json query_store(std::string& err)
                 out["artifacts"].push_back(std::move(row));
             }
         }
+    }
+    for (const auto& id : memory_ids) {
+        std::vector<std::string> logs;
+        std::string log_err;
+        {
+            std::lock_guard<std::recursive_mutex> lock(session_store_mutex());
+            if (!active_document_store().list_ids(SessionDocumentKind::Log, id, logs, log_err))
+                continue;
+        }
+        for (const auto& log_id : logs)
+            out["sidecars"].push_back({{"id", id}, {"kind", "session-log"}, {"logId", log_id}});
     }
     out["sessionCount"] = out["sessions"].size();
     out["sidecarCount"] = out["sidecars"].size();
@@ -1583,60 +1386,6 @@ std::vector<std::string> recent_session_artifact_paths(int max_sessions,
     std::vector<std::string> out;
     if (max_sessions <= 0 || max_paths <= 0)
         return out;
-
-#if defined(FEATURE_SECURE_STORAGE) && FEATURE_SECURE_STORAGE
-    {
-        const StoreOptions options = active_options();
-        if (secure_backend_requested(options)) {
-            // REVERT startup-perf: this used to call list_meta(), which decrypts
-            // every SessionTranscript just to sort on updatedAt, then load()
-            // decrypts the newest ones again. The document index already stores
-            // updated_at as UTC ISO-8601, so only max_sessions bodies are read.
-            const auto listed = pm::storage::list_documents(secure_paths(options));
-            if (!listed.ok) {
-                err = listed.error;
-                return out;
-            }
-            struct Row {
-                std::string id;
-                std::string updated;
-            };
-            std::vector<Row> rows;
-            const std::string prefix = "pm://session/";
-            rows.reserve(listed.items.size());
-            for (const auto& meta : listed.items) {
-                if (meta.type != pm::model::ResourceType::SessionTranscript)
-                    continue;
-                if (meta.uri.rfind(prefix, 0) != 0)
-                    continue;
-                std::string id = meta.uri.substr(prefix.size());
-                if (id.empty())
-                    continue;
-                rows.push_back(Row{std::move(id), meta.updated_at});
-            }
-            std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
-                return a.updated > b.updated;
-            });
-            std::set<std::string> seen_lower;
-            int loaded = 0;
-            for (const auto& row : rows) {
-                if (loaded >= max_sessions)
-                    break;
-                nlohmann::json session;
-                std::string load_err;
-                if (!load(row.id, session, load_err))
-                    continue;
-                ++loaded;
-                collect_session_artifact_paths(session, out, seen_lower);
-                if (static_cast<int>(out.size()) >= max_paths)
-                    break;
-            }
-            if (static_cast<int>(out.size()) > max_paths)
-                out.resize(static_cast<std::size_t>(max_paths));
-            return out;
-        }
-    }
-#endif
 
     const auto metas = list_meta(err);
     if (!err.empty())

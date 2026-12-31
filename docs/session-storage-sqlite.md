@@ -1,6 +1,6 @@
 # Tanit | Local chat storage and end-to-end encrypted sync
 
-Engineering handover · 30 December 2026 · Package architecture and phased plan for `database.cpp`, `encryption.cpp`, `vfs.cpp`, desktop, Android and the account service
+Engineering handover · 31 December 2026 · Package architecture and phased plan for `database.cpp`, `encryption.cpp`, `vfs.cpp`, desktop, Android and the account service
 
 **Goal** — A user can start a conversation offline on the desktop, continue on a phone and recover it on a replacement device. The operator of the sync service cannot decrypt the stored content, even with access to PostgreSQL, object storage and backups.
 
@@ -10,20 +10,147 @@ Engineering handover · 30 December 2026 · Package architecture and phased plan
 
 ## 1. Assignment for the implementing agent
 
-Verify all remaining `OPEN` entries against the repositories before touching host code. Entries marked `VERIFIED` below were inspected on 30 December 2026; entries marked `OPEN` remain to be traced before host integration (Phase H1+). Preserve existing public contracts where practical. Use synthetic fixtures only.
+Verify all remaining `OPEN` entries against the repositories before touching host code. Entries marked `VERIFIED` below were inspected on 30–31 December 2026. Preserve existing public contracts where practical. Use synthetic fixtures only.
 
 | Area | Trace or verify | Evidence and decision |
 |---|---|---|
-| Session persistence | Follow one completed turn from Android UI through JNI and native code, then repeat on desktop. Find file formats, sidecars, ID allocation, streaming checkpoints and concurrent writers. | OPEN (noted: `CMakeLists.txt` references `PME1` encrypted `sessions.json` via libsodium secretbox + DPAPI; exact turn/sidecar writer flow still to trace before `llm.cpp` integration). |
-| Agent and context | Locate turn assembly, tool call/result matching, memory reduction, summaries, artifact extraction, replay and provider-specific payloads. Identify fields needed for faithful continuation. | OPEN (deferred until package-level phases P1–P4 pass). |
-| SQLite | Identify actual linked versions per target, JSON availability, database location, connection ownership, migration runner and threading model. | VERIFIED: No native C++ SQLite target exists in `CMakeLists.txt`, `src/`, or `packages/` (only Android Kotlin `RecordingSearch.kt` uses platform `SQLiteDatabase`). **Decision:** Own a pinned SQLite amalgamation (≥ 3.45, enabling UTF-8 JSON and JSONB benchmarking with identical behavior on Windows and Android NDK) inside the fresh `packages/database.cpp` package (`pm-database-lib`, `pm-database` CLI). |
-| Identity and pairing | Trace the existing LAN pairing flow, pinned device identity, user verification, key storage and device removal. Check references to PME2, Ed25519 and libsodium against source. | PARTIALLY VERIFIED: `packages/encryption.cpp` implements Ed25519 `Identity`, pinned 3-message `Handshake` (`PMEH` → `PME2/v1` XChaCha20-Poly1305), `pm::room::Broker` (`PairOffer`/`PairAccept`/`Fingerprint`), `FileOffer` (`PMFO`, cleartext manifest — unsuitable as-is for private sync manifests), and `PMD1/v1` datagrams; Windows-only so far (`SA-16` Linux/Android NDK open). Local key wrapping exists in `packages/commons.cpp/src/storage/secure_storage_win.cpp` (DPAPI + Windows Hello TPM + `MockWindowsHello`); `secure_storage_linux.cpp` is currently a plaintext pass-through and must fail closed for real vaults; `commons.cpp/src/security/backends/win/WinDpapiCrypto.cpp` is a stub. `packages/win32/` owns UIA/clipboard/shell, not DPAPI. Host LAN pairing in `packages/server.cpp` and Android Keystore still OPEN. |
-| Account service | Identify stable account subject, profile boundary, authorization middleware, account switching, PostgreSQL migrations, role privileges and deletion lifecycle. | OPEN (`packages/postgres` exists as a small static lib; live account service schema/RLS still to trace before Phase H3). |
-| Transfer and storage | Inspect existing sync journal, VFS, cloud home, resumable uploads and URL generation. Verify whether paths, hashes or previews reach the server. | PARTIALLY VERIFIED: `packages/vfs.cpp` (`pm-vfs-lib`, `pm-vfs-client`, `pm-vfs`) provides jailed mounts/binds, `open_read`, `write_stream`, `CommitGuard`, `operation_id`, and `pm::vfs::ops`. No pre/post encryption hook exists on `Store` yet. **Decision:** Add an opt-in pre/post byte/stream transform hook in `packages/vfs.cpp` (off by default; wired to `encryption.cpp` `secretstream` for encrypted blob staging/reads). Cloud home & resumable HTTP URLs still OPEN. |
-| AI and diagnostics | Trace direct provider, proxy, remote agent, telemetry, crash reporting, HTTP logging, device backup and export paths. | OPEN (deferred to host integration). |
-| Build and tests | Record exact native, Android and server build/test commands, CI targets and fixture locations. | PARTIALLY VERIFIED: PolyMech standalone packages use per-package `CMakeLists.txt`, `CMakePresets.json`, `scripts/cmake.mjs`, `scripts/ninja.mjs`, `package.json`, CLI11 + nlohmann JSON stdout (exit 0/1/2), and root `package.json` aliases (`build:cpp:<pkg>`, `test:pm-<pkg>`). `encryption.cpp` and `vfs.cpp` follow this contract; `database.cpp` currently has `.gitignore` and `LICENSE` only and will be scaffolded to match. |
+| Session persistence | Follow one completed turn from Android UI through JNI and native code, then repeat on desktop. Find file formats, sidecars, ID allocation, streaming checkpoints and concurrent writers. | VERIFIED (31 December 2026). Two stores share a session id. **Desktop UI transcript:** `ChatWebPanel_Sessions.cpp` RPC `saveChatSession` / `loadChatSession` / `listChatSessions` call `media::llm::chat_sessions::{save,load,list_meta}`. Default backend is `SecureStorage` with protection `Signed` (`chat_session_store.hpp`). URIs: `pm://session/<id>`, `pm://session-memory/<id>`, `pm://session-log/<id>__<log>`. Signed documents are plaintext JSON plus a signature (`secure_plaintext_allowed` is true for `Plain` and `Signed`). Encrypted mode writes `PMD1` secretbox blobs. Settings: `security.secureStorage.sessions`. Env: `PM_CHAT_SESSION_STORE` / `_ROOT` / `_PROTECTION` / `_MAX`. GPO never enables legacy files. Legacy files (`session_store_dir()/chat-web/<id>.json`) are test-only (`FEATURE_COMMAND_TEST`). `save()` load-merges `agent_task_id` and `agent_log_paths`. `chat_session_store.cpp` has no mutex. **Agent memory (both hosts):** `session_get_or_create` allocates or reuses an id; persist writes `{id,title,created_at,updated_at,memory_state,events}` through `persist_session_locked`. Secure backend stores that JSON as `pm://session-memory/<id>`; otherwise `<session_store_dir>/<id>.json`. In-process cache is `SessionStore` under one mutex. Mid-turn durability is `session_append_journal` (secure: `pm://session-log/<id>__journal`; files: `<id>.journal.jsonl`, cap 200). `session_append_turn` rings `events`. Default session dir is `get_config_dir()/sessions`, override `set_session_store_dir` or `PM_IMAGE_SESSION_DIR`. **Android:** JNI sets `profile/sessions`. `cmake/android-chat-features.cmake` compiles `FEATURE_SECURE_STORAGE=1` and links `secure_storage.cpp` + `secure_storage_linux.cpp` even though Gradle passes `-DFEATURE_SECURE_STORAGE=OFF`. Native persist therefore uses signed secure documents under `profile/sessions`. Kotlin `ChatSessions.ensure` still writes a stub `sessions/<id>.json`. UI bubbles live in `<id>.transcript.json` because native persist rewrites memory documents and would drop UI fields. `loadTranscript` falls back to `memory_state` `turn_pair` items. `ChatSessions.delete` removes `<id>.*` and `resources/documents/session-*`. **Stale CMake note:** `FEATURE_ENCRYPT_SESSIONS` still mentions PME1 `sessions.json`; no `src/` or `packages/llm.cpp` writer uses that option. Live PME1 is settings export (`pm_image_settings.cpp`). |
+| Agent and context | Locate turn assembly, tool call/result matching, memory reduction, summaries, artifact extraction, replay and provider-specific payloads. Identify fields needed for faithful continuation. | VERIFIED (31 December 2026). Hosts call `run_turn` (`ChatWebPanel_Agent.cpp`, `pm_android_agent.cpp`). `session_load` fills `Turn.memory_state` and `recent_events`. `agent_factory.cpp` builds the provider thread: client `seed_chat_messages` win; otherwise `InjectRecentMessages` copies up to 4 `turn_pair`s / 6000 chars from `memory_state.items` (`recent_dialogue_messages` in `agent_context.cpp`). Newest assistant body may reload from the run log via `load_agent_final_text`. Tool loop matches `tool_calls[].id` to `tool` messages with `tool_call_id`; transcript keeps `responses_output_items` for the Responses API. After each tool result, `session_append_journal` records `{kind,tool,ok,output_paths,error}`. `MemoryFeature::on_finish` writes turn-pairs, artifacts and checkpoints into `memory_state.items` through `session_write_memory`. Desktop also `session_append_turn`s a compact `{user,assistant,tools,spoken,media_outputs}` event. Faithful continuation needs: session id, `memory_state.items` (turn_pair metadata `user`/`assistant`/`source_log`/`body_available`/`delegated_goal_only`), journal entries, run-log documents, UI transcript entries (desktop `entries[]` or Android `.transcript.json`), tool call ids, artifact locators, and planner/provider transcript fields. Import must never replay tools. |
+| SQLite | Identify actual linked versions per target, JSON availability, database location, connection ownership, migration runner and threading model. | VERIFIED (31 December 2026). `packages/database.cpp` pins SQLite **3.51.3** amalgamation (`SQLITE_THREADSAFE=1`, FTS5, JSON1, WAL, foreign keys). `pm-database-lib` owns `RecordStore` (SQLite default, Memory differential backend), schema migrations, `WriteQueue` single-writer + RO WAL readers, and optional `PgSyncStore`. Host `CMakeLists.txt` does not yet `add_subdirectory(packages/database.cpp)`. Android NDK has not built this package. Chat history still lives in the JSON/secure-document stores above. |
+| Identity and pairing | Trace the existing LAN pairing flow, pinned device identity, user verification, key storage and device removal. Check references to PME2, Ed25519 and libsodium against source. | VERIFIED for host mapping (31 December 2026). **LAN pairing** (`packages/server.cpp`) is TLS-fingerprint + ticket, distinct from vault `PMEH`/`PME2`. Desktop QR `tanit://pair?v=1&host&port&fp&secret&name`. Phone `LanPair` checks the pin in the TLS handshake before storing the secret. `confirm_pairing` writes `PeerRecord` (`lan/devices.json`: `tls_fp`, `token_sha256`, `PeerTrust::{Verifying,Paired,Revoked}`) with every capability off. Phone offer: `phone_lan_pair_offer`. Removal: `forget_peer` / `forget_revoked_device`. **Vault crypto** remains `packages/encryption.cpp` (`Identity`, `Handshake`, `SA-16` still Windows-only). **Local wrap:** Windows DPAPI/Hello in `secure_storage_win.cpp`. Android Keystore AES-GCM (`SecretCipher`, `aks:v1:`) wraps OAuth tokens and LAN keys only (`NativeSecure`, `pm_android_oauth_store.cpp`). Chat session documents on Android use `secure_storage_linux.cpp`, whose `wrap_local_secret` copies bytes unchanged. Real vault keys must fail closed on that wrapper. |
+| Account service | Identify stable account subject, profile boundary, authorization middleware, account switching, PostgreSQL migrations, role privileges and deletion lifecycle. | PARTIALLY VERIFIED (31 December 2026). Tanit sign-in is OIDC device login against a Zitadel issuer (`pm_android_device_login.cpp`, `src/lib/zitadel_store.hpp`). Profile directory is the ownership boundary; CLI/desktop/server serialize session writes with `.zitadel-session.lock`. Pre-host sync auth is `pm-database pg serve --require-auth` (admin bearer, device tokens, optional `custom_verifier` for a Zitadel-style JWT). `packages/postgres` is a Supabase PostgREST client, not the chat-vault schema. pm-pics Postgres/RLS (`docs/migrate-rls.md`) is the CMS leaving Supabase, not Tanit chat vaults. Product account-service RLS, deletion lifecycle and vault tables remain H3. |
+| Transfer and storage | Inspect existing sync journal, VFS, cloud home, resumable uploads and URL generation. Verify whether paths, hashes or previews reach the server. | PARTIALLY VERIFIED. `packages/vfs.cpp` (`pm-vfs-lib`, `pm-vfs-client`, `pm-vfs`) provides jailed mounts/binds, `open_read`, `write_stream`, `CommitGuard`, `operation_id`, and `pm::vfs::ops`. Artifact bytes stay on VFS; they are not stored in the chat-record database. P3 encryption hooks remain deferred. Cloud home and resumable HTTP URLs still OPEN for H3. |
+| AI and diagnostics | Trace direct provider, proxy, remote agent, telemetry, crash reporting, HTTP logging, device backup and export paths. | PARTIALLY VERIFIED (31 December 2026). Turns go to the configured provider `base_url` (direct or Tanit login router). Desktop and Android persist a per-run agent log (`persist_agent_run_log`): secure backend stores `pm://session-log/...`; Android file fallback is `profile/logs/agent-<session>-<stamp>.json`. Android also logs truncated tool names and payloads to logcat (`pm-chat`). Session journals and memory documents hold user/assistant text. Settings export can write PME1 on Windows. A full privacy audit of HTTP logs, crash dumps, backups and export remains H4. Cloud inference can read any plaintext request it handles. |
+| Build and tests | Record exact native, Android and server build/test commands, CI targets and fixture locations. | VERIFIED (31 December 2026). Package commands: `npm run build:cpp:database` / `npm run test:pm-database` (includes `npm run test:pg` when Postgres is available); `npm run build:cpp:encryption` / `npm run test:pm-encryption` (includes `vault-sync-pg`); `npm run build:cpp:vfs` / `npm run test:pm-vfs`. Host tanit/Android builds stay out of this track unless asked. `pm-database-lib` is not linked into the host yet. |
 
 Return a small implementation plan mapped to these findings. Flag any design change that alters who can decrypt data. Do not silently downgrade encryption when an integration is missing.
+
+## 1b. H0 host map, threat notes and H1 plan
+
+Inspected 31 December 2026. Host code is unchanged. P3 VFS encryption hooks stay deferred: file bytes remain on VFS, with their own artifact sync.
+
+### Current writers (one completed turn)
+
+```text
+Desktop
+  Chat UI  → saveChatSession → chat_sessions::save → pm://session/<id>   (Signed JSON by default)
+  Agent    → run_turn → MemoryFeature → session_write_memory → pm://session-memory/<id>
+           → session_append_journal / persist_agent_run_log → pm://session-log/<id>__…
+Android
+  NativeChat → jni sets profile/sessions → run_turn → same agent memory/journal/log path
+             (FEATURE_SECURE_STORAGE=1, linux wrap is pass-through)
+  Kotlin UI → ChatSessions.saveTranscript → sessions/<id>.transcript.json
+             ChatSessions.ensure         → stub sessions/<id>.json
+```
+
+H1 must import every one of those documents. A desktop `pm://session/<id>` transcript is not the Android `.transcript.json`, and neither is the agent `memory_state`.
+
+### Who can currently read chat content
+
+| Store | At rest today | Who can read |
+|---|---|---|
+| Desktop session/memory/log, protection `Signed` (default) | Signed plaintext JSON | Anyone who can read the profile directory |
+| Desktop protection `Encrypted` | `PMD1` secretbox; key wrapped with DPAPI/Hello | The Windows user profile that can unwrap the local key |
+| Android session documents | Signed JSON; `wrap_local_secret` is a no-op | Anyone who can read app-private storage, including a backup of that tree |
+| Android UI transcript / stub JSON | Plain files under `profile/sessions` | Same as above |
+| Android OAuth / LAN secrets | Keystore `aks:v1:` | This device’s Keystore |
+| Pre-host PG sync (`pm-database`) | Optional vault codec; server stores opaque payloads | Package tests only; host not wired |
+
+Moving chat into SQLite without raising protection would keep the same readers. Enabling cloud sync of today’s default `Signed` documents would put titles and turns on the server in the clear. H1 local store may stay local-only; H2 must wrap vault keys with DPAPI/Hello and Android Keystore and fail closed on the Linux pass-through. Do not treat LAN pairing (`tls_fp` + ticket) as vault-device approval.
+
+### H1 plan (gated; do not start until this map is accepted)
+
+1. Add chat domain tables in `packages/llm.cpp` over `pm-database-lib` (sessions, turns, tool exchanges, artifact locators, memories, local projections). Keep `pm-database-lib` crypto-free.
+2. Staging importer, originals untouched: desktop secure documents (`pm://session`, `session-memory`, `session-log`, artifacts), leftover `chat-web/*.json`, Android `sessions/<id>.json`, `<id>.transcript.json`, journals, `resources/documents/session-*`, and run logs. Preserve existing ids. Repeat import for idempotency.
+3. Dual-read behind a flag. One active writer. Context fixtures: same `memory_state` + budget must rebuild the same recent-message list as `recent_dialogue_messages`.
+4. Tool-result allowlist/redactor before any record is eligible for later sync. Import never executes tools.
+5. Leave VFS artifact bytes where they are. Store locators only.
+
+Unknowns that stay OPEN: product choice of default at-rest protection after H1; Android Keystore wrap for vault keys (H2); live account-service RLS (H3); cloud blob URLs (H3, after P3); H4 log/export audit.
+
+## 1c. First consumer: `chat_session_store` SQLite-only
+
+Inspected and started 31 December 2026. The public `media::llm::chat_sessions` API stays the host contract. Desktop UI, JNI, and the security CLI keep calling `save` / `load` / `list_meta` / memory and log document helpers. Filesystem and secure-document session adapters are gone. SQLite is mandatory. Android `ChatSessions` lists, loads, saves, and deletes through JNI into that same store. Pins, last-id, and the schedule index stay small profile files.
+
+### Why the old store was unsafe to extend
+
+One session id was written by several independent layouts:
+
+| Writer | SecureStorage (default) | Legacy / non-secure branch |
+|---|---|---|
+| UI transcript | `pm://session/<id>` | `session_store_dir()/chat-web/<id>.json` |
+| Agent memory | `pm://session-memory/<id>` | `<session_store_dir>/<id>.json` written by `agent_memory.cpp` |
+| Journal | `pm://session-log/<id>__journal` | `<id>.journal.jsonl` appended by `agent_memory.cpp` |
+| Run log | `pm://session-log/<id>__<log>` | runner `opts.log_path` written by `agent_runner_log.cpp` |
+| Snapshots | `pm://session-log/snapshots__<name>` | `<config>/snapshots/<name>.json` |
+
+Memory and log document APIs refused every non-secure backend (`"secure session storage is not active"`). Call sites branched on `using_secure_storage()` and wrote files themselves. A SQLite option added on top of that split would have created a third writer.
+
+### Interface
+
+`packages/llm.cpp/src/llm/session_document_store.hpp` owns the backend contract:
+
+- `SessionDocumentKind::{Transcript,Memory,Log}`
+- `SessionDocumentKey { kind, session_id, log_id }`
+- `SessionDocumentStore::{load,save,remove,list_ids,remove_session}`
+
+Missing documents set `found=false` and succeed. Corrupt documents fail so persist cannot replace them with an empty session. Callers pass sanitized ids. The store owns paths, `pm://` URIs, and SQLite record ids.
+
+Implementations:
+
+| Backend | Class | Token | Default |
+|---|---|---|---|
+| Local SQLite over `pm::database::RecordStore` | `SqliteSessionStore` | `sqlite` | yes, only backend |
+
+Stale settings or env tokens cannot select files or secure documents. GPO keeps SQLite and may still raise protection. Default protection is `Plain`. Encryption stays optional; requesting `encrypted` fails closed until a PayloadCodec is wired. SQLite writes are local-only (`queue_sync=false`). Artifact bytes stay on VFS. Debug dump writes readable JSON under `session-store dump --out <dir>`.
+
+SQLite mapping, account `local`, vault `chat`:
+
+| Document | collection | record_id | parent_id |
+|---|---|---|---|
+| Transcript | `session` | `t.<session>` | session id |
+| Memory | `session-memory` | `m.<session>` | session id |
+| Log | `session-log` | `l.<session>__<log>` | session id |
+
+`RecordStore` keys rows by `(account_id, vault_id, record_id)`, so transcript and memory cannot share the bare session id. Database file: `<root>/chat-sessions.sqlite`.
+
+### Cleanup landed
+
+- `agent_memory.cpp` persist, load, journal, list, delete, and snapshots always go through `chat_sessions` document APIs.
+- `agent_runner_log.cpp` always `save_session_log_document`. Legacy files still also write `opts.log_path` so existing fallback readers keep working until import.
+- `try_list_secure_memory_ids` lists memory ids for every backend. `list_session_memory_ids` is the new name.
+- `chat_session_store.cpp` serializes document access with one recursive mutex.
+- `seed_from_agent_session` copies agent memory through `save_session_memory_document`.
+
+### Tests
+
+Standalone backends, no tanit build:
+
+```text
+node packages/database.cpp/scripts/cmake.mjs -S packages/llm.cpp/tests/session-store -B packages/llm.cpp/tests/session-store/build -G Ninja
+node packages/database.cpp/scripts/cmake.mjs --build packages/llm.cpp/tests/session-store/build --target pm-llm-session-store-test
+packages/llm.cpp/tests/session-store/build/pm-llm-session-store-test.exe
+```
+
+31 December 2026: SQLite round-trip transcript, memory, journal, list, missing load, dump, and `remove_session`. Host `npm run test:secure-storage` covers the sqlite session-store suite. Android JNI `nativeListChatSessions` / `nativeLoadChatSession` / `nativeSaveChatSession` / `nativeLoadChatSessionMemory` pin `profile/sessions` and call the same C++ store. Kotlin `ChatSessions` no longer writes `sessions/<id>.json` or `<id>.transcript.json`. Device coverage is `AgentNativeInstrumentedTest#sessionStore_sqliteRoundTrip` (`node android/tanit/scripts/run-android-tests.cjs session-store`). 31 December 2026 emulator: session-store, smoke, and `ScheduleHostTest` passed against the SQLite store.
+
+### Todos
+
+- [x] Map current filesystem and secure-storage writers.
+- [x] Define `SessionDocumentStore` and keep the public `chat_sessions` API.
+- [x] Make memory/log/journal/list/delete work on the filesystem backend.
+- [x] Route `agent_memory` and run-log persist through the store.
+- [x] Implement `SqliteSessionStore` over `RecordStore` with sync off.
+- [x] Standalone SQLite tests, including dump.
+- [x] Link `pm-database-lib` into host, security, and Android CMake and compile `sqlite_session_store.cpp` (`PM_LLM_WITH_DATABASE`).
+- [x] Rebuild host/security and run `session-store` CLI probes for the sqlite backend.
+- [x] Android Kotlin `ChatSessions` reads and writes through the shared C++ store.
+- [ ] Optional PayloadCodec for SQLite session documents.
+- [ ] Normalized chat tables (turns, tool exchanges, artifact locators) after the document store is the only writer.
+- [ ] Raise at-rest protection before any SQLite payload is eligible for sync. Do not upload default `Signed` JSON in the clear.
+- [ ] Context fixtures: same `memory_state` + budget rebuilds the same recent-message list.
+
+H1 document storage can stay local-only. Encryption, Keystore wrap, account sync, compression, key rotation, and JSON/Markdown export stay on the later H2–H4 / radar list.
 
 ## 1a. Package architecture and dependency boundaries
 
@@ -200,14 +327,14 @@ Work proceeds **package-first**: scaffold and pass standalone `npm test` suites 
 |---|---|---|---|
 | P1. Database package scaffold | `packages/database.cpp` | PolyMech package layout (`CMakeLists.txt`, `CMakePresets.json`, `package.json`, `scripts/`, `pm-database-lib`, `pm-database` CLI, root `package.json` aliases). Pinned SQLite ≥ 3.45 amalgamation, RAII C++20 API, migration runner, WAL/integrity checks, generic opaque sync-replica/outbox/cursor/tombstone tables, and synthetic JSON vs. JSONB `bench` subcommand. | `npm run build:cpp:database` and `npm run test:pm-database` pass on Windows; atomic write+outbox, atomic pull-page+cursor, crash-rollback, account partitioning, and `EXPLAIN QUERY PLAN` fixtures pass. |
 | P2. Vault crypto & sync harness | `packages/encryption.cpp` | `VaultKey` / independent epoch keyring, canonical sync record envelope (`upsert`/`tombstone`, client-only AAD), recovery kit + `VaultRecoveryPackage`, `crypto_secretstream` streaming artifact + encrypted manifest, device-approval vault transfer over existing pairing/`Handshake`, in-memory sync server stand-in + hostile fault modes, synthetic-marker leak oracle, KAT vectors (`kat.v1.json`), and parser fuzzing. | `npm run build:cpp:encryption` and `npm run test:pm-encryption` pass; two simulated devices round-trip records and artifacts, unapproved/revoked devices fail, wrong recovery secret leaves state unchanged, dropped-ack retries deduplicate, and zero synthetic markers leak. |
-| P3. Opt-in VFS encryption hooks | `packages/vfs.cpp` | Narrow pre-write / post-read byte-stream transform hook on `Store` / artifact staging (default build stays zero-crypto). Opt-in test adapter wiring `encryption.cpp` `secretstream` + random object naming + mandatory `FINAL` tag verification before `publish_local`. | `npm run test:pm-vfs` passes with hooks off (no regression) and with opt-in crypto on: ciphertext-only bytes on mount, truncated/tampered streams rejected before publish, abandoned staging files wiped. |
-| P4. Cross-package round-trip | `database.cpp` + `encryption.cpp` + `vfs.cpp` | Package-level integration driver composing two real SQLite files (`pm-database-lib`), real vault envelopes & `secretstream` (`pm-encryption-lib`), encrypted VFS mounts (`pm-vfs-lib`), and the in-memory sync server. | Exercises the package-testable items of Section 8 end-to-end (two-device convergence, offline branches/tombstones, dropped acks, crash mid-pull, recovery kit restore, device revoke + interrupted epoch rotation, Account A/B isolation) without touching `llm.cpp`, Tanit, or Android. |
+| P3. Opt-in VFS encryption hooks | `packages/vfs.cpp` | Narrow pre-write / post-read byte-stream transform hook on `Store` / artifact staging (default build stays zero-crypto). Opt-in test adapter wiring `encryption.cpp` `secretstream` + random object naming + mandatory `FINAL` tag verification before `publish_local`. | Deferred. Chat records do not store file bytes; artifact sync stays on VFS. |
+| P4. Cross-package round-trip | `database.cpp` + `encryption.cpp` + `vfs.cpp` | Package-level integration driver composing two real SQLite files (`pm-database-lib`), real vault envelopes (`pm-encryption-lib`), and HTTP/PostgreSQL. VFS artifact mounts remain deferred with P3. | Record path: `vault-sync` / `vault-sync-pg` and `pm-database pg selftest` cover two-device records, recovery, revoke/epoch, auth and HTTP restart. Artifact/`secretstream` VFS round-trip stays with P3. |
 
 ### Host and service integration (gated on P1–P4 green)
 
 | Stage | Deliverable | Exit condition |
 |---|---|---|
-| H0. Map host internals | Complete remaining `OPEN` rows in Section 1 (`llm.cpp` turns/tools, `server.cpp` pairing, Android Keystore, account service Postgres/RLS, diagnostics) and threat model. | Actual host integration points and unknowns documented. |
+| H0. Map host internals | Complete remaining `OPEN` rows in Section 1 (`llm.cpp` turns/tools, `server.cpp` pairing, Android Keystore, account service Postgres/RLS, diagnostics) and threat model. | Done 31 December 2026: Section 1 and Section 1b. Remaining OPEN items are H2–H4 (NDK crypto, account RLS, cloud URLs, log audit). |
 | H1. Local chat store (`llm.cpp`) | Chat domain tables/migrations over `pm-database-lib`, tool-result allowlist/redactor, local-only privacy propagation, and resumable staging importer behind a flag. | Existing history opens offline and context construction matches fixtures on Windows and Android. |
 | H2. Platform trust & NDK | Configure `database.cpp` + `encryption.cpp` (`SA-16`) on Android NDK + Linux; wire Windows DPAPI/Hello (`commons.cpp/src/storage/secure_storage_win.cpp`) and Android Keystore; fail closed on non-secure wrappers. | Windows and Android pass identical KAT vectors, read each other's encrypted test records, and reject unapproved clients. |
 | H3. Account service & incremental sync | PostgreSQL tables, RLS, per-vault write serialization, resumable encrypted blob upload, outbox/cursor worker over live transport. | Offline desktop + phone edits converge under retries, concurrent branches, cursor expiry, and restarts. |

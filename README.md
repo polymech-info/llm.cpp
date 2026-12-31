@@ -9,6 +9,7 @@ Sources live under `src/`. Include root for `"llm/..."`, `"kbot.h"`, and `<liboa
 | Surface | Where | State |
 |---|---|---|
 | Agent loop, planner, memory, skills | `src/llm/agent*.cpp` | Runs inside Tanit and `tanit-cli` |
+| Chat session store | `chat_session_store.cpp`, `sqlite_session_store.cpp` | SQLite documents for transcript, memory, and logs. Desktop, CLI, and Android share this store |
 | Tool catalog and path-tool dispatch | `tool_catalog.cpp`, `path_tool_catalog.cpp`, `path_tool_executor.cpp`, `src/llm/tools/` | Catalog is shared. Desktop tools stay on the host lists |
 | llama.cpp client | `llama_agent_client.cpp`, `llama_vlm_client.cpp` | Talks to the sibling `lib/llm` tree. This package links it and does not absorb it |
 | Realtime voice | `realtime_voice_agent.cpp`, `realtime_agent_bridge.cpp`, `src/kbot/llm_client_realtime.cpp` | Speech session behind `FEATURE_REALTIME` |
@@ -98,11 +99,37 @@ sequenceDiagram
 | Decisions and iteration | `agent_decide.cpp`, `decisions.cpp`, `agent_each.cpp` |
 | Loopback | `loopback_agent_client.cpp` |
 | External runners | `agent_runner.cpp`, `agent_runner_claude_code.cpp`, `agent_runner_codex.cpp`, `agent_runner_cursor.cpp` |
-| Memory and skills | `agent_memory.cpp`, `agent_memory_recall.cpp`, `agent_memory_artifacts.cpp`, `agent_skills.cpp`, `skills/skillshub.cpp`, `agent_scheduler.cpp`, `chat_session_store.cpp` |
+| Memory and skills | `agent_memory.cpp`, `agent_memory_recall.cpp`, `agent_memory_artifacts.cpp`, `agent_skills.cpp`, `skills/skillshub.cpp`, `agent_scheduler.cpp` |
+| Chat sessions | `chat_session_store.cpp`, `session_document_store.hpp`, `sqlite_session_store.cpp` | Public API `media::llm::chat_sessions`. SQLite is the only backend |
 | MCP | `mcp_config.cpp`, `mcp_stdio_client.cpp`, `mcp_stream_client.cpp`, `mcp_tools_cache.cpp`, `tools/mcp/` |
 | CLI records | `agent_cli.hpp`, `agent_cli_launch.hpp`, `server_options_cli.hpp` |
 
 `pm-llm` and Tanit fill the same option records. Tanit maps `PmImageCliState` in `src/cli/pm_image_cmd_llm_agent_server.cpp` and calls `run_llm_agent_openai_server`.
+
+### Chat sessions
+
+Transcript, memory, journal, run logs, and snapshots persist through `media::llm::chat_sessions`. `SessionDocumentStore` is the backend contract. `SqliteSessionStore` writes those documents into `pm-database-lib` with sync off. The database file is `<sessions>/chat-sessions.sqlite` (`PM_CHAT_SESSION_STORE_ROOT` overrides the directory). Default protection is plain JSON. Encryption stays optional and fails closed until a payload codec is wired.
+
+```mermaid
+flowchart LR
+  Desktop["Tanit / tanit-cli"]
+  Phone["Android ChatSessions"]
+  Api["chat_sessions API"]
+  Store["SqliteSessionStore"]
+  Db["chat-sessions.sqlite"]
+
+  Desktop --> Api
+  Phone --> Api
+  Api --> Store --> Db
+```
+
+| Document | SQLite collection | Record id |
+|---|---|---|
+| Transcript | `session` | `t.<session>` |
+| Memory | `session-memory` | `m.<session>` |
+| Log | `session-log` | `l.<session>__<log>` |
+
+Hosts call `save` / `load` / `list_meta` and the memory and log helpers. Android JNI pins `profile/sessions` and uses the same API. Pins, last-id, and the schedule index stay small profile files. Debug dump writes readable JSON: `tanit-security --json session-store dump --out <dir> [--id <id>]`. Design notes: `docs/session-storage-sqlite.md`.
 
 ### Tools
 
@@ -189,8 +216,9 @@ packages/llm.cpp/
   cli/main.cpp            pm-llm
   src/kbot/               wrapper and realtime client
   src/liboai/             OpenAI HTTP components
-  src/llm/                agent, tools, MCP, llama, serve
+  src/llm/                agent, tools, MCP, llama, serve, sessions
   tests/orchestrator/     agent and dry-run harnesses
+  tests/session-store/    SQLite session document checks
   docs/                   per-topic notes
 ```
 
@@ -207,6 +235,8 @@ node packages/llm.cpp/tests/orchestrator/test-agent-context-decide.mjs
 node packages/llm.cpp/tests/orchestrator/test-agent-learn-decide.mjs
 node tests/orchestrator/test-llm-server.mjs --mode loopback --only chat,each,decide
 node tests/orchestrator/test-llm-server-tools.mjs --mode loopback
+node packages/database.cpp/scripts/cmake.mjs -S packages/llm.cpp/tests/session-store -B packages/llm.cpp/tests/session-store/build -G Ninja
+node packages/database.cpp/scripts/cmake.mjs --build packages/llm.cpp/tests/session-store/build --target pm-llm-session-store-test
 ```
 
 Add `--mode live` for a real provider call. Decide, context, and learn do that today. Iterator live skips until the chat profile has a router key.
@@ -236,12 +266,13 @@ flowchart LR
   L --> E
 ```
 
-Android already compiles an explicit subset (`cmake/android-agent.cmake`), including `ServiceTools_Android.cpp` and the Android memory tools, and leaves browser use and app use on the desktop. On the LAN the phone is a client of that desktop server: the turn, the browser, and the app tools stay on the machine that can see the windows. ESP32 and the other small boards follow the phone's LAN shape, or a still smaller in-process tool list when the board itself should run the loop.
+Android already compiles an explicit subset (`cmake/android-agent.cmake`), including `ServiceTools_Android.cpp`, the Android memory tools, and `sqlite_session_store.cpp`, and leaves browser use and app use on the desktop. On the LAN the phone is a client of that desktop server: the turn, the browser, and the app tools stay on the machine that can see the windows. ESP32 and the other small boards follow the phone's LAN shape, or a still smaller in-process tool list when the board itself should run the loop.
 
 ## Next
 
 1. **Consolidate.** Move `AgentTool` out of the host `constants.hpp`. Install the Tanit provider row and brand identity from the host. Turn `path_tool_executor.cpp` into a registry so browser, computer use, pictures, audio, video, service, sequencer, and search stay host registrations. Then the host source lists can become this package's library without collapsing the chat-plugin split.
 2. **Android.** Keep the in-process subset free of Win32 includes. Keep the LAN client on the desktop server for browser use, app use, and shared folders.
 3. **ESP32 and friends.** Same pairing and option records as the phone when the board is a client. A local loop only for the tools that fit the board.
+4. **Session sync.** Local SQLite is in place on desktop and Android. Next is optional payload encryption, then HTTP sync of those records to PostgreSQL.
 
-Deeper notes live in `docs/`: `llm-agents.md`, `llm-tools.md`, `browser-use.md`, `browser-use-next.md`, `llm-server.md`, `llama.md`, `realtime.md`, `mcp.md`, `agent-memory-next.md`.
+Deeper notes live in `docs/`: `llm-agents.md`, `llm-tools.md`, `browser-use.md`, `browser-use-next.md`, `llm-server.md`, `llama.md`, `realtime.md`, `mcp.md`, `agent-memory-next.md`, `session-storage-sqlite.md`.
