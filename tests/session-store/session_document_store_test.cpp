@@ -105,9 +105,23 @@ int main()
     const fs::path dump_dir = root / "dump";
     expect(sqlite.dump_session("sess-dump", dump_dir, err), "sqlite dump session " + err);
     expect(fs::exists(dump_dir / "sess-dump" / "transcript.json"), "sqlite dump wrote transcript.json");
-    std::ifstream dumped(dump_dir / "sess-dump" / "transcript.json");
-    nlohmann::json dumped_json = nlohmann::json::parse(dumped, nullptr, false);
-    expect(dumped_json.is_object() && dumped_json.value("title", "") == "Dump Me", "sqlite dump transcript json");
+    {
+        std::ifstream dumped(dump_dir / "sess-dump" / "transcript.json");
+        nlohmann::json dumped_json = nlohmann::json::parse(dumped, nullptr, false);
+        expect(dumped_json.is_object() && dumped_json.value("title", "") == "Dump Me", "sqlite dump transcript json");
+    }
+    {
+        std::ofstream stale(dump_dir / "sess-dump" / "stale.json");
+        stale << "{\"stale\":true}";
+    }
+    transcript["title"] = "Dump Again";
+    expect(sqlite.save(transcript_key("sess-dump"), transcript, err), "sqlite save dump overwrite " + err);
+    expect(sqlite.dump_session("sess-dump", dump_dir, err), "sqlite dump overwrite " + err);
+    expect(!fs::exists(dump_dir / "sess-dump" / "stale.json"), "sqlite dump overwrite removes stale files");
+    std::ifstream dumped_again(dump_dir / "sess-dump" / "transcript.json");
+    nlohmann::json dumped_again_json = nlohmann::json::parse(dumped_again, nullptr, false);
+    expect(dumped_again_json.is_object() && dumped_again_json.value("title", "") == "Dump Again",
+           "sqlite dump overwrite transcript json");
 
     nlohmann::json global_memory{
         {"memory_state", {{"hometown", "LisbonHarbor"}}},

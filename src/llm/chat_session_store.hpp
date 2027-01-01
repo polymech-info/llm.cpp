@@ -62,6 +62,9 @@ inline constexpr const char* k_global_memory_id = "global";
 /// Returns false only when listing fails.
 bool try_list_secure_memory_ids(std::vector<std::string>& out, std::string& err);
 bool list_session_memory_ids(std::vector<std::string>& out, std::string& err);
+bool list_session_log_ids(const std::string& session_id,
+                          std::vector<std::string>& out,
+                          std::string& err);
 std::filesystem::path store_dir();
 std::filesystem::path session_path(const std::string& id);
 
@@ -105,13 +108,21 @@ bool delete_session_log_document(const std::string& session_id,
                                  const std::string& log_id,
                                  std::string& err);
 
-/// Write readable JSON copies for debugging. `dest_dir/<id>/transcript.json`,
-/// `memory.json`, and `logs/<log>.json`. Encryption stays optional; dump writes
-/// the stored document bytes as JSON.
+/// Default export directory: `get_config_dir()/sessions_raw`.
+std::filesystem::path default_export_dir();
+
+/// Write readable JSON copies. Empty `dest_dir` uses `default_export_dir()`.
+/// Layout: `dest_dir/<id>/transcript.json`, `memory.json`, and `logs/<log>.json`.
+/// An existing `dest_dir/<id>` folder is replaced so a re-export overwrites it.
+/// Encryption stays optional; export writes the stored document bytes as JSON.
 bool dump_session(const std::string& session_id,
                   const std::filesystem::path& dest_dir,
                   std::string& err);
 bool dump_store(const std::filesystem::path& dest_dir, std::string& err);
+bool export_session(const std::string& session_id,
+                    const std::filesystem::path& dest_dir,
+                    std::string& err);
+bool export_store(const std::filesystem::path& dest_dir, std::string& err);
 
 struct AgentFinalTextSlice {
     std::string text;
@@ -163,6 +174,43 @@ bool seed_from_agent_session(const std::string& session_id,
 /// Returns session metadata plus first-class memory/artifact/security sidecar
 /// entries without requiring callers to know which storage backend is active.
 nlohmann::json query_store(std::string& err);
+
+struct ChatSearchHit {
+    std::string session_id;
+    std::string title;
+    std::string snippet;
+    std::string source;
+    long long updated_at = 0;
+    int mark_start = 0;
+    int mark_length = 0;
+};
+
+/// Case-insensitive substring search over transcripts, session memory, and
+/// logs. Tool-created names and paths in those documents are included.
+/// One hit per chat. Empty query returns no hits.
+std::vector<ChatSearchHit> search_sessions(const std::string& query,
+                                           int limit,
+                                           std::string& err);
+nlohmann::json encode_search_hits(const std::vector<ChatSearchHit>& hits);
+
+struct ArtifactSearchHit {
+    std::string path;
+    std::string label;
+    std::string snippet;
+    std::string source;
+    std::string session_id;
+    std::string session_title;
+    long long updated_at = 0;
+    int mark_start = 0;
+    int mark_length = 0;
+};
+
+/// Filename search over created artifacts: the persisted xblox / CLI MRU and
+/// chat session file, image, and resultPaths. Empty query returns no hits.
+std::vector<ArtifactSearchHit> search_artifacts(const std::string& query,
+                                                int limit,
+                                                std::string& err);
+nlohmann::json encode_artifact_hits(const std::vector<ArtifactSearchHit>& hits);
 PruneResult prune(const PruneOptions& options, std::string& err);
 
 /// Collect filesystem artifact paths from recent chat sessions (file/image entries

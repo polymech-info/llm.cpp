@@ -8,6 +8,7 @@
 #include "ui_defaults.hpp"
 #include "fs/fs_guard.hpp"
 #include "llm/llm_constants.hpp"
+#include "llm/tools/run/run_artifacts.hpp"
 #include "llm/tools/run/run_capture.hpp"
 #include "logging/pm_log.hpp"
 #include "pm_branding_config.hpp"
@@ -285,6 +286,21 @@ execute(const nlohmann::json& args,
             return fatal("run: cwd blocked \xe2\x80\x94 " + deny);
     }
 
+    RunIdentity identity;
+    identity.session_id = current_capture_session_id();
+    auto artifacts = RunArtifactScope::begin(
+        identity,
+        media::path::path_from_utf8(cwd),
+        media::settings::get_config_dir());
+    const auto output_dir_utf8 = media::path::path_to_utf8(artifacts.output_dir());
+    const auto invocation_id = artifacts.identity().invocation_id;
+    const auto session_id = artifacts.identity().session_id;
+    const auto attach_artifacts = [&](media::llm::path::ExecuteResult& result) {
+        attach_run_artifacts(result.envelope, artifacts.finish());
+        if (!cwd.empty())
+            result.envelope["cwd"] = cwd;
+    };
+
 #if PM_RUN_TOOL_HAS_APPCONTAINER
     if (wants_sandbox_offload(args)) {
         const ShellSpec shell = detect_shell(shell_hint);
@@ -446,6 +462,7 @@ execute(const nlohmann::json& args,
             r.error = "run: " + res.error;
             r.envelope["error"] = r.error;
         }
+        attach_artifacts(r);
         return r;
     }
 #endif
@@ -459,6 +476,12 @@ execute(const nlohmann::json& args,
     opts.cwd            = cwd;
     opts.timeout_ms     = timeout_ms;
     opts.augment_path   = true;
+    if (!output_dir_utf8.empty())
+        opts.extra_env.emplace_back("TANIT_OUTPUT_DIR", output_dir_utf8);
+    if (!invocation_id.empty())
+        opts.extra_env.emplace_back("TANIT_INVOCATION_ID", invocation_id);
+    if (!session_id.empty())
+        opts.extra_env.emplace_back("TANIT_SESSION_ID", session_id);
 
     // Streaming hook
     opts.on_output_chunk = [](const std::string& stream, const std::string& chunk) {
@@ -518,6 +541,7 @@ execute(const nlohmann::json& args,
         r.error = "run: " + res.error;
         r.envelope["error"] = r.error;
     }
+    attach_artifacts(r);
     return r;
 }
 

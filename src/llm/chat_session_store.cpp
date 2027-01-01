@@ -677,6 +677,20 @@ bool try_list_secure_memory_ids(std::vector<std::string>& out, std::string& err)
     return list_session_memory_ids(out, err);
 }
 
+bool list_session_log_ids(const std::string& session_id,
+                          std::vector<std::string>& out,
+                          std::string& err)
+{
+    std::lock_guard<std::recursive_mutex> lock(session_store_mutex());
+    out.clear();
+    err.clear();
+    if (session_id.empty()) {
+        err = "missing session id";
+        return false;
+    }
+    return active_document_store().list_ids(SessionDocumentKind::Log, session_id, out, err);
+}
+
 std::filesystem::path store_dir()
 {
     return sqlite_db_path(active_options()).parent_path();
@@ -1150,6 +1164,20 @@ bool save_session_log_document(const std::string& session_id,
     return active_document_store().save(log_key(session_id, log_id), document, err);
 }
 
+std::filesystem::path default_export_dir()
+{
+    return media::settings::get_config_dir() / "sessions_raw";
+}
+
+namespace {
+
+std::filesystem::path resolve_export_dir(const std::filesystem::path& dest_dir)
+{
+    return dest_dir.empty() ? default_export_dir() : dest_dir;
+}
+
+} // namespace
+
 bool dump_session(const std::string& session_id,
                   const std::filesystem::path& dest_dir,
                   std::string& err)
@@ -1161,7 +1189,7 @@ bool dump_session(const std::string& session_id,
         err = "sqlite session storage is not active";
         return false;
     }
-    return sqlite->dump_session(session_id, dest_dir, err);
+    return sqlite->dump_session(session_id, resolve_export_dir(dest_dir), err);
 }
 
 bool dump_store(const std::filesystem::path& dest_dir, std::string& err)
@@ -1173,7 +1201,19 @@ bool dump_store(const std::filesystem::path& dest_dir, std::string& err)
         err = "sqlite session storage is not active";
         return false;
     }
-    return sqlite->dump_all(dest_dir, err);
+    return sqlite->dump_all(resolve_export_dir(dest_dir), err);
+}
+
+bool export_session(const std::string& session_id,
+                    const std::filesystem::path& dest_dir,
+                    std::string& err)
+{
+    return dump_session(session_id, dest_dir, err);
+}
+
+bool export_store(const std::filesystem::path& dest_dir, std::string& err)
+{
+    return dump_store(dest_dir, err);
 }
 
 bool delete_session_log_document(const std::string& session_id,

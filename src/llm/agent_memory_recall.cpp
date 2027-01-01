@@ -11,8 +11,6 @@
 #include "logging/logger.h"
 #include "string/string_sanitizers.hpp"
 
-#include <fstream>
-
 #if !defined(FEATURE_LLAMA)
 #  define FEATURE_LLAMA 0
 #endif
@@ -26,7 +24,6 @@
 #include <cmath>
 #include <cstdlib>
 #include <functional>
-#include <mutex>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -37,73 +34,6 @@ namespace {
 
 using SMF  = pm::llm::StructuredMemoryFeature;
 using SMFs = pm::llm::StructuredMemoryFeatures;
-
-std::mutex& pending_mutex()
-{
-    static std::mutex m;
-    return m;
-}
-
-std::unordered_map<std::string, std::string>& pending_by_session()
-{
-    static std::unordered_map<std::string, std::string> map;
-    return map;
-}
-
-void drop_pending_if_store_changed()
-{
-    const std::filesystem::path dir = session_store_dir();
-    std::lock_guard<std::mutex> lk(pending_mutex());
-    static std::filesystem::path seen;
-    if (dir == seen)
-        return;
-    pending_by_session().clear();
-    seen = dir;
-}
-
-std::filesystem::path pending_recall_path(const std::string& session_id)
-{
-    namespace fs = std::filesystem;
-    return session_store_dir() / (sanitize_session_id(session_id) + ".pending_recall.txt");
-}
-
-bool persist_pending_recall(const std::string& session_id, const std::string& block)
-{
-    namespace fs = std::filesystem;
-    const fs::path path = pending_recall_path(session_id);
-    std::error_code ec;
-    fs::create_directories(path.parent_path(), ec);
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out)
-        return false;
-    out << block;
-    return out.good();
-}
-
-void clear_pending_recall_file(const std::string& session_id)
-{
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    fs::remove(pending_recall_path(session_id), ec);
-}
-
-std::optional<std::string> load_pending_recall_file(const std::string& session_id)
-{
-    namespace fs = std::filesystem;
-    const fs::path path = pending_recall_path(session_id);
-    std::error_code ec;
-    if (!fs::exists(path, ec) || ec)
-        return std::nullopt;
-    std::ifstream in(path, std::ios::binary);
-    if (!in)
-        return std::nullopt;
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    const std::string block = ss.str();
-    if (block.empty())
-        return std::nullopt;
-    return block;
-}
 
 using media::strutil::lower_ascii;
 
@@ -841,7 +771,6 @@ MemoryRecallTelemetry memory_recall_enqueue_pending(
     std::string* block_out)
 {
     MemoryRecallTelemetry tel;
-    drop_pending_if_store_changed();
     if (!pm::llm::has_feature(features, SMF::HybridRecallSearch) || session_id.empty())
         return tel;
 
@@ -882,7 +811,6 @@ MemoryRecallTelemetry memory_recall_enqueue_pending(
         if (block_out)
             *block_out = block;
         tel.pending_enqueued = true;
-        clear_pending_recall_file(session_id);
     }
 
     tel.total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -903,31 +831,6 @@ MemoryRecallTelemetry memory_recall_enqueue_pending(
                  + " total_ms=" + std::to_string(tel.total_ms)
                  + " pending=" + (tel.pending_enqueued ? "1" : "0"));
     return tel;
-}
-
-std::optional<std::string> memory_recall_take_pending(const std::string& session_id)
-{
-    drop_pending_if_store_changed();
-    if (session_id.empty())
-        return std::nullopt;
-
-    {
-        std::lock_guard<std::mutex> lk(pending_mutex());
-        auto& map = pending_by_session();
-        auto it = map.find(session_id);
-        if (it != map.end() && !it->second.empty()) {
-            std::string out = std::move(it->second);
-            map.erase(it);
-            clear_pending_recall_file(session_id);
-            return out;
-        }
-    }
-
-    auto disk = load_pending_recall_file(session_id);
-    if (!disk || disk->empty())
-        return std::nullopt;
-    clear_pending_recall_file(session_id);
-    return disk;
 }
 
 std::string memory_recall_format_inject_block(

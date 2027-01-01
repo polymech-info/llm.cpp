@@ -1,7 +1,7 @@
 #pragma once
 //
-// Hybrid memory recall — BM25 (+ optional dense via VectorStore) with RRF fusion,
-// background indexing of session memory items, and pending inject for turn N+1.
+// Hybrid memory recall — BM25 (+ optional dense via VectorStore) with RRF fusion
+// and background indexing of session memory items.
 //
 
 #include "llm_constants.hpp"
@@ -10,7 +10,6 @@
 
 #include <cstdint>
 #include <filesystem>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -118,7 +117,7 @@ void memory_recall_remove_session_items(
 /// Score `query` (the current user request). Hits already shown in full in
 /// the recent item window are dropped. Turn-pair summaries are not: the
 /// prompt only has an excerpt. When `block_out` is set, the formatted block
-/// is written there and nothing is stored for a later turn.
+/// is written there for this turn.
 MemoryRecallTelemetry memory_recall_enqueue_pending(
     const std::string& session_id,
     std::string_view query,
@@ -126,9 +125,6 @@ MemoryRecallTelemetry memory_recall_enqueue_pending(
     pm::llm::StructuredMemoryFeatures features,
     const std::string& embed_model_hint = {},
     std::string* block_out = nullptr);
-
-/// Take and clear pending recall for session_id (InjectPendingRecall / on_prepare).
-std::optional<std::string> memory_recall_take_pending(const std::string& session_id);
 
 /// Render ## Recalled memory block (UTF-8 capped).
 std::string memory_recall_format_inject_block(

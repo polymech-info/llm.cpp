@@ -1089,8 +1089,8 @@ public:
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // MemoryRecallFeature
-//   on_prepare: take pending hybrid-recall block (turn N → inject turn N+1).
-//   on_finish:  index session items + enqueue pending recall for next turn.
+//   on_prepare: rank the current user request and inject ## Recalled memory.
+//   on_finish:  index session items for later searches.
 // ═══════════════════════════════════════════════════════════════════════════════
 
 class MemoryRecallFeature final : public IAgentFeature {
@@ -1101,8 +1101,6 @@ public:
     void on_prepare(Turn& turn, const ProviderSettings&, PreparedRun& run) override {
         if (turn.task_id.empty()) return;
         using SMF = pm::llm::StructuredMemoryFeature;
-        // A block scored against an earlier prompt is not this request.
-        (void)memory_recall_take_pending(turn.task_id);
         turn.pending_recall_inject.clear();
         if (turn.structured_memory_features == 0)
             return;

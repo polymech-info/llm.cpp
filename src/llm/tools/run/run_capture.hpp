@@ -23,6 +23,7 @@ fs::path agent_run_temp_directory();
 /// host, which pm-media cannot call. set/clear_current_task_id forward here.
 void set_capture_session_id(const std::string& id);
 void clear_capture_session_id();
+std::string current_capture_session_id();
 
 /// Collision-safe path for one stream. Empty session_id uses the current
 /// agent task id, or "unscoped" when no session is active.

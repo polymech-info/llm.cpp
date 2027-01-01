@@ -53,7 +53,7 @@ on_prepare, phase order
                           writes planner_meta, TurnMode, tool allowlist
   ToolsFeature / MCP      OpenAI tool schemas for this turn
   MemoryFeature           thread-local task scope (persist is on_finish)
-  MemoryRecallFeature     index + enqueue pending recall for THIS prompt
+  MemoryRecallFeature     rank THIS prompt and inject ## Recalled memory
   Snapshot / skills / Agent.md / workflow
   SystemPromptFeature     system-prompt.md + dynamic blocks below
         |
@@ -64,8 +64,7 @@ LLM + tools
         v
 on_finish
   MemoryFeature           capture turn_pair, artifacts, rules; evict; save
-  MemoryRecallFeature     index new items (recall for the NEXT user text
-                          already ran at the start of this turn)
+  MemoryRecallFeature     index new items for later searches
 ```
 
 `default_agent()` order is in `agent_factory.cpp`: embed, path scope,
@@ -138,7 +137,7 @@ Defaults, after `session_load`, inside `build_system_prompt_impl` when
 | `## Recent turns` | `InjectItems`, and not `ReplayTranscript` | last **4** `turn_pair`s, about **192** bytes of user text, **192** of assistant text, **520** for the whole record, **2200** for the section | Compact tail. Tool lines are hints. Full reply is not here. |
 | `## Session Items` | `InjectItems` | **10** items, **4000** bytes. Planner uses half. | Artifacts and checkpoints. `role=turn_pair` is skipped here so it is not listed twice. |
 | `## Relevant Session Rules` | `InjectRules` | **1500** bytes, **20** stored rules | Includes synthesized "act on the newest item, do not ask" rules. |
-| `## Recalled memory` | `InjectPendingRecall` | `k_recall_inject_chars` (**1500**) at render | Whatever hybrid recall enqueued at the **start** of this turn. |
+| `## Recalled memory` | `InjectPendingRecall` | `k_recall_inject_chars` (**1500**) at render | Hybrid recall scored against this turn's user text. |
 | `## Conversation History` | `ReplayTranscript` | up to **36_000** bytes (`k_session_memory_inject_chars`) | Off by default. This is the only automatic dump of `recent_events`. |
 | `## Stored Memory` | none; runs whenever `memory_state` is a non-empty object | **2000** bytes if the object has no items/artifacts/instructions, else **800** bytes of leftover keys | Session facts. Global facts live in `m.global`. |
 
@@ -196,7 +195,7 @@ recall does not select them and nobody calls `memory_read`.
 
 **Hybrid recall.** `MemoryRecallFeature::on_prepare` searches the current
 user text against session items and global memory, then may set
-`pending_recall_inject` for the system prompt of **this** turn (the search
+the `## Recalled memory` block for the system prompt of **this** turn (the search
 ran before the prompt was built). Hits already in the recent Session Items
 window are suppressed. A fact that was truncated inside `## Recent turns`
 can be treated as "already shown" and not expanded.

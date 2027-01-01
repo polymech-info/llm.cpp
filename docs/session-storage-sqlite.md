@@ -102,7 +102,7 @@ Implementations:
 |---|---|---|---|
 | Local SQLite over `pm::database::RecordStore` | `SqliteSessionStore` | `sqlite` | yes, only backend |
 
-Stale settings or env tokens cannot select files or secure documents. GPO keeps SQLite and may still raise protection. Default protection is `Plain`. Encryption stays optional; requesting `encrypted` fails closed until a PayloadCodec is wired. SQLite writes are local-only (`queue_sync=false`). Artifact bytes stay on VFS. Debug dump writes readable JSON under `session-store dump --out <dir>`.
+Stale settings or env tokens cannot select files or secure documents. GPO keeps SQLite and may still raise protection. Default protection is `Plain`. Encryption stays optional; requesting `encrypted` fails closed until a PayloadCodec is wired. SQLite writes are local-only (`queue_sync=false`). Artifact bytes stay on VFS. Export writes readable JSON under `<config-dir>/sessions_raw` by default. An existing `<id>` folder is replaced. CLI: `npm run export`, or `tanit-cli llm export [--id <id>] [--out <dir>]`. Extra flags: `npm run export -- --id <id>`. Chat search reads the same SQLite documents: `search_sessions` matches transcripts, memory, and logs, including tool-created file names. Hosts expose it as RPC `searchChatSessions` and `GET /v1/chat/sessions/search`. Artifact search matches filenames from the persisted xblox / CLI MRU and chat session file, image, and `resultPaths` rows: RPC `searchChatArtifacts` and `GET /v1/chat/artifacts/search`.
 
 ### Build and sync boundary
 
@@ -158,7 +158,7 @@ packages/llm.cpp/tests/session-store/build/pm-llm-session-store-test.exe
 - [ ] Raise at-rest protection before any SQLite payload is eligible for sync. Do not upload default `Signed` JSON in the clear.
 - [ ] Context fixtures: same `memory_state` + budget rebuilds the same recent-message list.
 
-H1 document storage can stay local-only. Encryption, Keystore wrap, account sync, compression, key rotation, and JSON/Markdown export stay on the later H2–H4 / radar list.
+H1 document storage can stay local-only. Encryption, Keystore wrap, account sync, compression, and key rotation stay on the later H2–H4 list. JSON export writes the stored documents under `sessions_raw`. Markdown export stays on the radar list.
 
 ## 1a. Package architecture and dependency boundaries
 

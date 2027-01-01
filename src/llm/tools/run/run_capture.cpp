@@ -311,6 +311,10 @@ void clear_capture_session_id() {
     tl_capture_session_id.clear();
 }
 
+std::string current_capture_session_id() {
+    return tl_capture_session_id;
+}
+
 fs::path agent_run_temp_directory() {
     return media::settings::get_config_dir() / "agent-temp" / "run";
 }

@@ -35,6 +35,7 @@ public:
     bool remove_session(const std::string& session_id, std::string& err) override;
 
     /// Write readable JSON copies of one session, or every session, under `dest_dir`.
+    /// Replaces `dest_dir/<id>` when that folder already exists.
     bool dump_session(const std::string& session_id,
                       const std::filesystem::path& dest_dir,
                       std::string& err);

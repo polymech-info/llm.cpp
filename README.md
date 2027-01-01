@@ -130,7 +130,7 @@ flowchart LR
 | Global memory | `session-memory` | `m.global` |
 | Log | `session-log` | `l.<session>__<log>` |
 
-Hosts call `save` / `load` / `list_meta` and the memory and log helpers. `memory_write` with `scope=global` stores the reserved document `m.global`. Session listing omits that id. Android JNI pins `profile/sessions` and uses the same API. Pins, last-id, and the schedule index stay small profile files. Debug dump writes readable JSON: `tanit-security --json session-store dump --out <dir> [--id <id>]`. Design notes: `docs/session-storage-sqlite.md`.
+Hosts call `save` / `load` / `list_meta` and the memory and log helpers. `memory_write` with `scope=global` stores the reserved document `m.global`. Session listing omits that id. Android JNI pins `profile/sessions` and uses the same API. Pins, last-id, and the schedule index stay small profile files. Export writes readable JSON under `<config-dir>/sessions_raw` by default and replaces an existing `<id>` folder: `npm run export`, or `tanit-cli llm export [--id <id>] [--out <dir>]`. Extra flags pass through `npm run export -- --id <id>`. `tanit-security --json session-store dump` uses the same writer. Chat search (`search_sessions` / RPC `searchChatSessions`) walks transcripts, session memory, and logs so tool-created names and paths remain findable. Artifact search (`search_artifacts` / RPC `searchChatArtifacts`) matches filenames in the xblox / CLI MRU and chat session file outputs. Design notes: `docs/session-storage-sqlite.md`.
 
 Desktop and Android CMake set `PM_DATABASE_BACKEND_POSTGRES=OFF`. Clients keep local SQLite and will sync over the HTTP server API. PostgreSQL stays behind that API, in the `pm-database pg` CLI, and later in an in-process agent backend on the server.
 

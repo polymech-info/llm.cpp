@@ -24,6 +24,7 @@ function(pm_llm_sources group out_var)
       "${_s}/tools/pictures/PictureTools.cpp"
       "${_s}/tools/run/RunTool.cpp"
       "${_s}/tools/run/run_capture.cpp"
+      "${_s}/tools/run/run_artifacts.cpp"
       "${_s}/tools/run/RunValidators.cpp"
       "${_s}/tools/browser_use/Tool_BrowserUse.cpp"
       "${_s}/tools/browser_use/browser_use_compact.cpp"
@@ -67,6 +68,8 @@ function(pm_llm_sources group out_var)
       "${_s}/agent_memory_artifacts.cpp"
       "${_s}/agent_scheduler.cpp"
       "${_s}/chat_session_store.cpp"
+      "${_s}/chat_session_search.cpp"
+      "${_s}/artifact_search.cpp"
       "${_s}/sqlite_session_store.cpp"
       "${_s}/change_store.cpp"
       "${_s}/security_review_host.cpp"
@@ -185,6 +188,7 @@ function(pm_llm_sources group out_var)
     set(_files
       "${_s}/tools/run/RunTool.cpp"
       "${_s}/tools/run/run_capture.cpp"
+      "${_s}/tools/run/run_artifacts.cpp"
       "${_s}/tools/run/RunValidators.cpp")
   elseif(group STREQUAL "chrome")
     set(_files
@@ -199,6 +203,8 @@ function(pm_llm_sources group out_var)
       "${_s}/agent_json_storage.cpp"
       "${_s}/mcp_tools_cache.cpp"
       "${_s}/chat_session_store.cpp"
+      "${_s}/chat_session_search.cpp"
+      "${_s}/artifact_search.cpp"
       "${_s}/sqlite_session_store.cpp"
       "${_s}/agent_memory.cpp"
       "${_s}/agent_store_io.cpp"
@@ -232,6 +238,8 @@ function(pm_llm_sources group out_var)
       "${_s}/agent_retrieval.cpp"
       "${_s}/agent_tool_provider.cpp"
       "${_s}/chat_session_store.cpp"
+      "${_s}/chat_session_search.cpp"
+      "${_s}/artifact_search.cpp"
       "${_s}/sqlite_session_store.cpp"
       "${_s}/loopback_agent_client.cpp"
       "${_s}/llama_agent_client.cpp"
@@ -254,6 +262,7 @@ function(pm_llm_sources group out_var)
       "${_s}/tools/audio/ReadTool.cpp"
       "${_s}/tools/run/RunTool.cpp"
       "${_s}/tools/run/run_capture.cpp"
+      "${_s}/tools/run/run_artifacts.cpp"
       "${_s}/tools/run/RunValidators.cpp"
       "${_s}/tools/computer_use/Tool_ComputerUse.cpp"
       "${_s}/tools/browser_use/Tool_BrowserUse.cpp"

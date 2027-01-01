@@ -175,11 +175,11 @@ static_assert(k_file_compose_copy_buffer_bytes >= 4096);
 //   StructuredMemoryFeature::IndexMemoryEntries
 //       Upsert session memory items into {config}/agent-memory-index (VectorStore).
 //   StructuredMemoryFeature::HybridRecallSearch
-//       BM25 (+ dense when indexed) + RRF after each turn; suppress hits already in
-//       the recent Session Items window; write pending for next turn; emit
-//       MemoryUpdate.recall telemetry (candidates, latency, overlap, bytes).
+//       BM25 (+ dense when indexed) + RRF on the current user request; suppress
+//       hits already in the recent Session Items window; emit MemoryUpdate.recall
+//       telemetry (candidates, latency, overlap, bytes).
 //   StructuredMemoryFeature::InjectPendingRecall
-//       Inject the pending "## Recalled memory" block once on the following turn.
+//       Inject the "## Recalled memory" block for this turn.
 //
 enum class StructuredMemoryFeature : std::uint32_t {
     None                   = 0,
@@ -202,10 +202,10 @@ enum class StructuredMemoryFeature : std::uint32_t {
     CaptureSelfCheck       = 1u << 13,
     /// Background upsert of session memory items into {config}/agent-memory-index.
     IndexMemoryEntries     = 1u << 14,
-    /// After each turn, BM25 (+ dense when available) + RRF; overlap-suppress vs
-    /// recent Session Items; write pending + emit MemoryUpdate.recall telemetry.
+    /// Rank the current user request with BM25 (+ dense when available) + RRF;
+    /// overlap-suppress vs recent Session Items; emit MemoryUpdate.recall telemetry.
     HybridRecallSearch     = 1u << 15,
-    /// on_prepare: rank the current user request and inject the block on this turn.
+    /// on_prepare: inject the ## Recalled memory block for this turn.
     InjectPendingRecall    = 1u << 16,
     /// Hydrate the last few completed turns as native user/assistant messages.
     /// Independent of InjectItems. ReplayTranscript stays off.

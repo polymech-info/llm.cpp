@@ -6,6 +6,7 @@
 #include "pm_image_cmd_llm_agent_prompt.hpp"
 #include "pm_image_cmd_llm_agent_server.hpp"
 #include "pm_image_cmd_llm_call.hpp"
+#include "pm_image_cmd_llm_export.hpp"
 #include "pm_image_cmd_llm_info.hpp"
 #include "pm_image_cmd_llm_list.hpp"
 #include "lan/tanit_lan.hpp"
@@ -110,9 +111,9 @@ namespace fs = std::filesystem;
 
 void pm_image_register_llm(CLI::App& app, PmImageCliState& s) {
 #if FEATURE_HOME_LLM_TOOLS
-    const char* llm_desc = "LLM: tools-list / tools-call / info (saved chat + image defaults) / agent (path tools)";
+    const char* llm_desc = "LLM: tools-list / tools-call / info / export (session JSON) / agent (path tools)";
 #else
-    const char* llm_desc = "LLM: info (saved chat defaults) / agent (text-only; built-in tools disabled)";
+    const char* llm_desc = "LLM: info (saved chat defaults) / export (session JSON) / agent (text-only; built-in tools disabled)";
 #endif
     s.llm_cmd = app.add_subcommand("llm", llm_desc);
     s.llm_cmd->require_subcommand(1);
@@ -221,6 +222,13 @@ void pm_image_register_llm(CLI::App& app, PmImageCliState& s) {
     s.llm_call_cmd->add_option("--image-file", s.llm_call_image_file,
         "Convenience: read this file, base64-encode it, and inject as arguments.image.b64.");
 #endif
+
+    s.llm_export_cmd = s.llm_cmd->add_subcommand("export",
+        "Write readable JSON copies of chat sessions. Default destination is <config-dir>/sessions_raw. Existing files there are overwritten.");
+    s.llm_export_cmd->add_option("--id", s.llm_export_id,
+        "Optional session id. Omit to export every session, including global memory.");
+    s.llm_export_cmd->add_option("--out", s.llm_export_out,
+        "Destination directory. Default: <config-dir>/sessions_raw.");
 
 #if FEATURE_HOME_LLM_TOOLS
     s.llm_agent_cmd = s.llm_cmd->add_subcommand("agent",
@@ -1085,6 +1093,8 @@ int pm_image_dispatch_llm(CLI::App& app, PmImageCliState& st,
         return pm_image_cmd_llm_list(app, st);
     if (st.llm_call_cmd && st.llm_call_cmd->parsed())
         return pm_image_cmd_llm_call(app, st);
+    if (st.llm_export_cmd && st.llm_export_cmd->parsed())
+        return pm_image_cmd_llm_export(app, st);
     if (st.llm_info_cmd && st.llm_info_cmd->parsed())
         return pm_image_cmd_llm_info(app, st);
     if (st.llm_agent_cmd && st.llm_agent_cmd->parsed())

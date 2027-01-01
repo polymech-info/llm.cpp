@@ -410,6 +410,14 @@ bool SqliteSessionStore::dump_session(const std::string& session_id,
         return false;
     }
     const auto session_dir = dest_dir / sid;
+    std::error_code ec;
+    if (std::filesystem::exists(session_dir, ec)) {
+        std::filesystem::remove_all(session_dir, ec);
+        if (ec) {
+            err = ec.message();
+            return false;
+        }
+    }
     nlohmann::json document;
     bool found = false;
     if (!load(transcript_key(sid), document, found, err))
