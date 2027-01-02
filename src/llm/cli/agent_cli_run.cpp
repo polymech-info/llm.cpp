@@ -22,6 +22,7 @@
 #include "cli/cli_tty.hpp"
 #include "html/html.h"
 #include "llm/agent_feature.hpp"
+#include "llm/filter/filter.hpp"
 #if defined(FEATURE_GPT_LIVE) && FEATURE_GPT_LIVE
 #include "llm/gpt_live_session.hpp"
 #endif
@@ -465,6 +466,20 @@ int pm_image_cmd_llm_agent(CLI::App& app, PmImageCliState& st,
                                         turn.allowed_path_tools,
                                         turn.planner_path_tool_allowlist_set);
     turn.parallel_tool_dispatch = !st.ag_no_parallel_tools;
+    {
+        const bool filter_on = !st.ag_no_llm_filter
+            && st.ag_llm_filter != "off" && st.ag_llm_filter != "0";
+        turn.filter = media::llm::filter::parse_filter_options(
+            filter_on, st.ag_llm_filter_channels);
+#if defined(PM_CLI_CONSENT_UI) && PM_CLI_CONSENT_UI
+        turn.consent_ui = resolve_consent_ui_for_launch(st.ag_consent_ui, launch_resolved);
+#else
+        turn.consent_ui = st.ag_consent_ui;
+#endif
+        if (turn.consent_ui == "yolo")
+            turn.consent_ui = "auto-allow";
+        turn.tool_consent_auto_allow = (turn.consent_ui == "auto-allow");
+    }
     turn.load_snapshot_name     = st.ag_load_snapshot;
     turn.save_snapshot_name     = st.ag_save_snapshot;
 

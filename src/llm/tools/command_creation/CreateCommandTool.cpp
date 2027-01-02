@@ -758,7 +758,8 @@ media::llm::path::ExecuteResult execute(const nlohmann::json& args)
         intent.interpreter = shell;
         intent.shell_line  = shell_line;
         const auto vr = media::llm::run::validate_command(shell_line, shell);
-        if (vr.tier == media::llm::run::ValidationTier::Deny)
+        if (vr.tier == media::llm::run::ValidationTier::Deny
+            || vr.tier == media::llm::run::ValidationTier::RequireOwner)
             return tool_err("blocked: " + vr.reason);
     } else {
         // Tokenise `command` only when it is not a path: "tanit-cli audio record" is
@@ -828,7 +829,8 @@ media::llm::path::ExecuteResult execute(const nlohmann::json& args)
             std::string line = intent.exe;
             for (const auto& a : intent.args) { line += ' '; line += a; }
             const auto vr = media::llm::run::validate_command(line, "");
-            if (vr.tier == media::llm::run::ValidationTier::Deny)
+            if (vr.tier == media::llm::run::ValidationTier::Deny
+                || vr.tier == media::llm::run::ValidationTier::RequireOwner)
                 return tool_err("blocked: " + vr.reason);
         }
     }

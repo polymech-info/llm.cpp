@@ -1,4 +1,5 @@
 #include "agent_feature.hpp"
+#include "llm/filter/filter.hpp"
 #include "json/json_utils.hpp"
 #include "agent_factory.hpp"   // feature factory declarations live there
 #include "agent_memory_recall.hpp"
@@ -1306,7 +1307,15 @@ public:
         } else {
             for (const std::size_t i : active_idx) {
                 const auto& entry = snap.entries[i];
-                s << "  - " << skill_name(entry) << ": " << capped_desc(entry) << "\n";
+                const std::string line = skill_name(entry) + ": " + capped_desc(entry);
+                media::llm::filter::FilterOptions opt = turn.filter;
+                if (auto hit = media::llm::filter::scan_text(
+                        line, media::llm::filter::FilterChannel::SkillCatalog,
+                        media::llm::filter::FilterTrust::Operator, opt)) {
+                    (void)hit;
+                    continue;
+                }
+                s << "  - " << line << "\n";
             }
         }
 
@@ -1332,9 +1341,16 @@ public:
     FeaturePhase phase() const noexcept override { return FeaturePhase::Context; }
     const char* name() const noexcept override { return "agent_md"; }
     void on_prepare(Turn& turn, const ProviderSettings&, PreparedRun&) override {
-        const std::string block = agent_md_prompt_block(turn);
+        std::string block = agent_md_prompt_block(turn);
         if (block.empty())
             return;
+        media::llm::filter::FilterOptions opt = turn.filter;
+        if (auto hit = media::llm::filter::scan_text(
+                block, media::llm::filter::FilterChannel::AgentMd,
+                media::llm::filter::FilterTrust::Operator, opt)) {
+            block = "## Agent.md\nUntrusted content in Agent.md was withheld pending owner approval.\n";
+            (void)hit;
+        }
         if (turn.system_extra.find("## Agent.md\n") != std::string::npos)
             return;
         if (turn.system_extra.empty())
@@ -1447,7 +1463,6 @@ public:
         const std::string raw = file.content.empty() ? std::string(k_builtin) : file.content;
         std::ostringstream prompt;
         prompt << detail::render_prompt_file(raw, turn, std::string(k_builtin));
-        append_security_context(prompt, turn);
         run.system_prompt = prompt.str();
         run.system_prompt_set = true;
         run.prompt_meta["security"] = {

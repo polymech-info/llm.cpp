@@ -1,4 +1,5 @@
 #include "RunTool.hpp"
+#include "llm/filter/filter_authorize.hpp"
 
 #include "constants.hpp"
 #include "core/app_exe_directory.hpp"
@@ -187,6 +188,7 @@ const char* validation_tier_token(ValidationTier tier) noexcept {
         case ValidationTier::Allow:      return "allow";
         case ValidationTier::Warn:       return "warn";
         case ValidationTier::WarnStrict: return "warn_strict";
+        case ValidationTier::RequireOwner: return "require_owner";
         case ValidationTier::Deny:       return "deny";
     }
     return "allow";
@@ -197,6 +199,7 @@ const char* validation_risk_token(ValidationTier tier) noexcept {
         case ValidationTier::Allow:      return "low";
         case ValidationTier::Warn:       return "medium";
         case ValidationTier::WarnStrict: return "high";
+        case ValidationTier::RequireOwner: return "high";
         case ValidationTier::Deny:       return "critical";
     }
     return "low";
@@ -254,12 +257,16 @@ execute(const nlohmann::json& args,
         pm::log::warn_lazy(k_ch, [&] { return "deny: " + vr.reason + " cmd=\"" + command.substr(0, 80) + "\""; });
         auto r = fatal("run: blocked \xe2\x80\x94 " + vr.reason);
         r.envelope["security_audit"] = run_security_audit_json(vr);
+        r.envelope["security_denied"] = true;
         return r;
     }
-    if (vr.tier == ValidationTier::WarnStrict && pm::llm::LLM_RUN_STRICT) {
-        pm::log::warn_lazy(k_ch, [&] { return "warn-strict blocked: " + vr.reason + " cmd=\"" + command.substr(0, 80) + "\""; });
+    if (vr.tier == ValidationTier::RequireOwner
+        && !media::llm::filter::owner_approval_held(command)) {
+        pm::log::warn_lazy(k_ch, [&] { return "require-owner: " + vr.reason + " cmd=\"" + command.substr(0, 80) + "\""; });
         auto r = fatal("run: blocked \xe2\x80\x94 " + vr.reason);
         r.envelope["security_audit"] = run_security_audit_json(vr);
+        r.envelope["security_denied"] = true;
+        r.envelope["require_owner"] = true;
         return r;
     }
     if (vr.tier == ValidationTier::Warn || vr.tier == ValidationTier::WarnStrict) {
@@ -360,6 +367,10 @@ execute(const nlohmann::json& args,
             add_grant(normalize_sandbox_path_for_run(cwd, cwd),
                       has_explicit_paths ? "read" : "read-write",
                       pm::security::GrantPropagation::NodeOnly);
+        if (!output_dir_utf8.empty())
+            add_grant(normalize_sandbox_path_for_run(output_dir_utf8, cwd),
+                      "read-write",
+                      pm::security::GrantPropagation::NodeOnly);
 
         // User-configured sandbox path policy (settings > Security > Sandbox paths).
         // Each entry is {path, mode, propagation?}. These are explicit, so they
@@ -409,9 +420,32 @@ execute(const nlohmann::json& args,
                     command = "$env:Path='" + joined + ";' + $env:Path; " + command;
                 else
                     command = "set \"PATH=" + joined + ";%PATH%\" && " + command;
-                sb.args = {shell.flag, command};
             }
         }
+
+        const auto inject_sandbox_env = [&](const std::string& key, const std::string& value) {
+            if (value.empty())
+                return;
+            if (shell.is_pwsh) {
+                std::string quoted = "'";
+                for (char c : value) {
+                    if (c == '\'')
+                        quoted += "''";
+                    else
+                        quoted += c;
+                }
+                quoted += "'";
+                command = "$env:" + key + "=" + quoted + "; " + command;
+                return;
+            }
+            if (value.find_first_of("\"&") != std::string::npos)
+                return;
+            command = "set \"" + key + "=" + value + "\" && " + command;
+        };
+        inject_sandbox_env("TANIT_OUTPUT_DIR", output_dir_utf8);
+        inject_sandbox_env("TANIT_INVOCATION_ID", invocation_id);
+        inject_sandbox_env("TANIT_SESSION_ID", session_id);
+        sb.args = {shell.flag, command};
 
         pm::log::info_lazy(k_ch, [&] {
             return "sandbox spawn cmd=\"" + command.substr(0, 120) + "\""

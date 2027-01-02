@@ -309,6 +309,15 @@ void pm_image_register_llm(CLI::App& app, PmImageCliState& s) {
         "When omitted: chat preset `consent_ui` (Yolo) if set, else win32 "
         "(native dialog). Pass cli for a stdio prompt.")
         ->group("Security");
+    s.llm_agent_cmd->add_option("--llm-filter", s.ag_llm_filter,
+        "Untrusted-content filter: on|off. Default on.")
+        ->group("Security");
+    s.llm_agent_cmd->add_flag("--no-llm-filter", s.ag_no_llm_filter,
+        "Alias for --llm-filter off.")
+        ->group("Security");
+    s.llm_agent_cmd->add_option("--llm-filter-channels", s.ag_llm_filter_channels,
+        "Comma-separated filter channels to keep enabled (browser,mcp,files,skills,...).")
+        ->group("Security");
     s.llm_agent_cmd->add_option("--consent-owner", s.ag_consent_owner,
         "Target descriptor (ipc id) for --consent-ui owner routing. Reserved; owner "
         "delegation is not wired yet.")

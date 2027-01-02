@@ -1,4 +1,5 @@
 #include "llm/tools/mcp/McpBridge.hpp"
+#include "llm/filter/filter.hpp"
 
 #include "core/cli_cancel.hpp"
 #include "llm/mcp_config.hpp"
@@ -474,7 +475,16 @@ std::unique_ptr<AgentMcpBridge> AgentMcpBridge::try_create(const std::filesystem
                 continue;
             const std::string remote_name = tj["name"].get<std::string>();
             const std::string openai_name = make_prefixed_tool_name(server_key, remote_name, bridge->registry_);
-            const std::string desc        = tj.value("description", std::string());
+            std::string desc        = tj.value("description", std::string());
+            {
+                const auto opt = media::llm::filter::snapshot_filter_options();
+                if (auto hit = media::llm::filter::scan_text(
+                        desc, media::llm::filter::FilterChannel::McpDescription,
+                        media::llm::filter::FilterTrust::Untrusted, opt)) {
+                    desc = "[description withheld: untrusted content]";
+                    (void)hit;
+                }
+            }
 
             RegisteredMcpTool reg;
             reg.server_index     = server_index;
@@ -618,6 +628,14 @@ bool AgentMcpBridge::call_tool(const std::string& openai_function_name, const nl
         return true;
     }
     envelope["mcp"]["result"] = compact_mcp_result_for_model(tr);
+    {
+        const auto opt = media::llm::filter::snapshot_filter_options();
+        if (auto hit = media::llm::filter::scan_envelope(
+                envelope, media::llm::filter::FilterChannel::McpResult,
+                media::llm::filter::FilterTrust::Untrusted, opt)) {
+            media::llm::filter::apply_filter_guard(envelope, *hit, opt);
+        }
+    }
     result_json               = envelope.dump();
     return true;
 }

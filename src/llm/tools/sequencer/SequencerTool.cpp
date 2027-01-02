@@ -2,6 +2,8 @@
 #include "SequencerTool.hpp"
 
 #include "llm/tools/commons/PathToolCommons.hpp"
+#include "llm/tools/run/RunValidators.hpp"
+#include "llm/filter/filter_authorize.hpp"
 #include "core/cli_cancel.hpp"
 #include "xblox_commands.hpp"
 #include "utils/conv.hpp"
@@ -11,7 +13,11 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
 #include "fs/path_sanitizer.hpp"
+#include "string/string_utils.hpp"
 
 namespace media::llm::path::detail {
 
@@ -134,6 +140,21 @@ ExecuteResult do_run_sequence(const nlohmann::json& args)
     if (roots.empty())
         return simple_error("run_sequence: 'steps' must not be empty");
 
+    for (const auto& step : roots) {
+        if (!step.is_object())
+            continue;
+        const std::string kind = step.value("kind", std::string{});
+        if (kind != "shell" && kind != "command")
+            continue;
+        const std::string command = step.value("command", std::string{});
+        const auto vr = media::llm::run::validate_command(command, "auto");
+        if (vr.tier == media::llm::run::ValidationTier::Deny)
+            return simple_error("run_sequence: blocked — " + vr.reason);
+        if (vr.tier == media::llm::run::ValidationTier::RequireOwner
+            && !media::llm::filter::owner_approval_held(command))
+            return simple_error("run_sequence: blocked — " + vr.reason);
+    }
+
     media::xblox::ExecutionOptions opts;
     opts.default_cwd            = agent_path_base_empty() ? std::filesystem::path{} : media::path::path_from_utf8(agent_path_base());
     opts.execute_external_commands = true;
@@ -190,12 +211,60 @@ ExecuteResult do_run_sequence(const nlohmann::json& args)
         }
     }
 
+    nlohmann::json merged_results = nlohmann::json::array();
+    std::unordered_map<std::string, std::size_t> result_index;
+    bool artifacts_truncated = false;
+    bool artifacts_incomplete = false;
+    for (const auto& ev : xr.events) {
+        if (!ev.data.is_object())
+            continue;
+        if (ev.data.value("artifacts_truncated", false))
+            artifacts_truncated = true;
+        if (ev.data.value("artifacts_incomplete", false))
+            artifacts_incomplete = true;
+        if (!ev.data.contains("results") || !ev.data["results"].is_array())
+            continue;
+        for (const auto& row : ev.data["results"]) {
+            if (!row.is_object())
+                continue;
+            std::string path = row.value("output_path", row.value("path", std::string{}));
+            if (path.empty())
+                continue;
+            const std::string key = media::strutil::lower_ascii(path);
+            std::error_code exists_ec;
+            const auto fs_path = media::path::path_from_utf8(path);
+            if (!std::filesystem::is_regular_file(fs_path, exists_ec) || exists_ec) {
+                const auto it = result_index.find(key);
+                if (it != result_index.end()) {
+                    merged_results[it->second] = nullptr;
+                    result_index.erase(it);
+                }
+                continue;
+            }
+            const auto existing = result_index.find(key);
+            if (existing != result_index.end()) {
+                merged_results[existing->second] = row;
+                continue;
+            }
+            result_index.emplace(std::move(key), merged_results.size());
+            merged_results.push_back(row);
+        }
+    }
+    nlohmann::json surviving = nlohmann::json::array();
+    for (auto& row : merged_results) {
+        if (row.is_object())
+            surviving.push_back(std::move(row));
+    }
+
     nlohmann::json payload = {
         {"ok",           xr.ok},
         {"step_count",   static_cast<int>(roots.size())},
         {"error_count",  static_cast<int>(xr.error_count)},
         {"context",      captured_context},
         {"steps",        summarise_events(xr.events)},
+        {"results",      std::move(surviving)},
+        {"artifacts_truncated", artifacts_truncated},
+        {"artifacts_incomplete", artifacts_incomplete},
     };
     if (!artifact_stem.empty()) {
         const std::string base = media::path::path_to_utf8(debug_dir);

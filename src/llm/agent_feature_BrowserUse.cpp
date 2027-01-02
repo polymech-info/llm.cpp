@@ -232,12 +232,11 @@ public:
                     else
                         env = &ev.payload;
                     if (env && media::llm::browser_use::envelope_flags_prompt_injection(*env)) {
-                        turn_ptr->browser_prompt_injection_abort = true;
                         turn_ptr->browser_prompt_injection_reason = env->value(
                             "prompt_injection_reason",
                             env->value("error", std::string{
-                                "prompt injection detected in browser content"}));
-                        logger::warn("[browser-use] prompt injection abort armed: "
+                                "untrusted content quarantined"}));
+                        logger::warn("[browser-use] untrusted content quarantined: "
                                      + turn_ptr->browser_prompt_injection_reason);
                     }
                 }

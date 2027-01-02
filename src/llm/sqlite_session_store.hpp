@@ -32,6 +32,8 @@ public:
                   const std::string& session_id,
                   std::vector<std::string>& out,
                   std::string& err) override;
+    /// Transcript list rows from SQLite summary_json. Does not hydrate payloads.
+    bool list_transcript_meta(std::vector<nlohmann::json>& out, std::string& err);
     bool remove_session(const std::string& session_id, std::string& err) override;
 
     /// Write readable JSON copies of one session, or every session, under `dest_dir`.

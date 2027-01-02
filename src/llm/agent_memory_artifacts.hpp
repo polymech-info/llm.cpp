@@ -114,6 +114,15 @@ nlohmann::json session_persist_security_decision(
 /// remain; downstream UIs/logs still get a useful summary without ballooning.
 nlohmann::json truncate_memory_update_for_log(nlohmann::json payload);
 
+/// True when a path-tool result row should be stored in session memory.
+/// `run` and `run_sequence` keep invocation_output, explicit, and
+/// process_correlated rows. workspace_inferred and ambiguous stay local.
+bool memory_keeps_path_result(std::string_view tool_name, const nlohmann::json& result_row);
+
+/// Paths from a tool envelope that session memory and journal recovery keep.
+nlohmann::json memory_output_paths_from_envelope(std::string_view tool_name,
+                                                 const nlohmann::json& envelope);
+
 /// Reconcile mid-turn journal entries into session memory after a crash or
 /// kill. Idempotent: skips tool_call_ids already listed under
 /// memory_state.journal_recovery.recovered_tool_call_ids and paths that

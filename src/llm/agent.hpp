@@ -29,6 +29,7 @@
 //
 #include "polymech_export.h"
 #include "llm/agent_tool_provider.hpp"
+#include "llm/filter/filter.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -246,6 +247,10 @@ struct Turn {
     std::vector<std::string> ask_path_tools;
     /// When true, Ask tools may run without an interactive prompt (`--consent-ui auto-allow`).
     bool tool_consent_auto_allow = false;
+    /// Resolved `--consent-ui` token (`cli`, `win32`, `auto-deny`, `auto-allow`, …).
+    std::string consent_ui;
+    /// Untrusted-content filter. Default on.
+    media::llm::filter::FilterOptions filter;
     /// Debug/log metadata from the planner pass.
     nlohmann::json planner_meta = nlohmann::json::object();
 

@@ -1,4 +1,5 @@
 #include "InfoTool.hpp"
+#include "llm/filter/filter.hpp"
 #include "fs/path_sanitizer.hpp"
 
 #include "AppFinder.hpp"
@@ -535,6 +536,20 @@ media::llm::path::ExecuteResult lookup_resources(
             resource, byte_limit, depth, agent::get_current_task_id());
         if (!payload.value("ok", false))
             return err("info_lookup: " + payload.value("error", std::string{"resource unavailable"}));
+        {
+            const auto opt = media::llm::filter::snapshot_filter_options();
+            if (auto hit = media::llm::filter::scan_envelope(
+                    payload, media::llm::filter::FilterChannel::SkillBody,
+                    media::llm::filter::FilterTrust::Operator, opt)) {
+                if (media::llm::filter::factory_finalizes_results()
+                    && hit->action == media::llm::filter::FilterAction::RequireOwner) {
+                    media::llm::filter::stamp_filter_pending_owner(payload, *hit);
+                } else {
+                    media::llm::filter::apply_filter_guard(payload, *hit, opt);
+                    return err("info_lookup: skill body withheld pending owner approval");
+                }
+            }
+        }
         return ok({
             {"tool", "info_lookup"},
             {"query", query},

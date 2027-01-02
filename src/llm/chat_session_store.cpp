@@ -718,15 +718,48 @@ std::vector<nlohmann::json> list_meta(std::string& err)
     err.clear();
     std::vector<nlohmann::json> out;
     const StoreOptions options = active_options();
-    std::vector<std::string> ids;
-    if (!active_document_store().list_ids(SessionDocumentKind::Transcript, {}, ids, err))
-        return out;
-    for (const auto& id : ids) {
-        nlohmann::json session;
-        bool found = false;
-        std::string load_err;
-        if (active_document_store().load(transcript_key(id), session, found, load_err) && found && session.is_object())
-            out.push_back(meta_row(session));
+    auto* sqlite = dynamic_cast<SqliteSessionStore*>(&active_document_store());
+    if (sqlite) {
+        std::vector<nlohmann::json> rows;
+        if (!sqlite->list_transcript_meta(rows, err))
+            return out;
+        for (auto& row : rows) {
+            const std::string id = row.value("id", std::string{});
+            if (id.empty())
+                continue;
+            const bool missing_title = !row.contains("title") || !row["title"].is_string()
+                || row["title"].get<std::string>().empty() || row["title"] == "Chat";
+            const bool missing_stamp = json_i64(row, "updatedAt") == 0 && json_i64(row, "createdAt") == 0;
+            if (missing_title || missing_stamp) {
+                nlohmann::json session;
+                bool found = false;
+                std::string load_err;
+                if (active_document_store().load(transcript_key(id), session, found, load_err) && found && session.is_object()) {
+                    out.push_back(meta_row(session));
+                    continue;
+                }
+            }
+            out.push_back(nlohmann::json{
+                {"id", id},
+                {"title", row.value("title", std::string{"Chat"})},
+                {"createdAt", json_i64(row, "createdAt")},
+                {"updatedAt", json_i64(row, "updatedAt")},
+                {"entryCount", row.contains("entryCount") && row["entryCount"].is_number_unsigned()
+                    ? row["entryCount"].get<std::uint64_t>()
+                    : static_cast<std::uint64_t>(json_i64(row, "entryCount"))},
+            });
+        }
+    } else {
+        std::vector<std::string> ids;
+        if (!active_document_store().list_ids(SessionDocumentKind::Transcript, {}, ids, err))
+            return out;
+        for (const auto& id : ids) {
+            nlohmann::json session;
+            bool found = false;
+            std::string load_err;
+            if (active_document_store().load(transcript_key(id), session, found, load_err) && found && session.is_object())
+                out.push_back(meta_row(session));
+        }
     }
     std::sort(out.begin(), out.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
         return json_i64(a, "updatedAt") > json_i64(b, "updatedAt");

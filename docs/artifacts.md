@@ -1,7 +1,7 @@
 # Run-tool artifact collection
 
 Date: 2027-01-01  
-Status: implementation plan, review merged  
+Status: Slice A and Slice B shipped on Windows; Slice C and Slice D remain  
 Scope: agent `run` (and xblox `shell`, which calls the same runner)  
 Watch roots for the first slice: **cwd** and allowlisted **config_dir** subtrees
 
@@ -26,7 +26,7 @@ The first slice watches:
 | Root | Source | Why |
 |---|---|---|
 | **cwd** | pinned agent folder, else process cwd, else fallback work folder (`RunTool::execute`) | Commands inherit the Explorer / agent folder and usually write beside the inputs. |
-| **config_dir allowlist** | `agent-temp/outputs/`, per-invocation output dir if one exists, approved downloads dir | Agent scratch that is meant to be user-facing. Everything else under config_dir is excluded by default. |
+| **config_dir allowlist** | per-invocation `agent-temp/outputs/<tenant>/<account>/<session>/<invocation>` | Agent scratch that is meant to be user-facing. Downloads and everything else under config_dir stay excluded. |
 
 Writes outside those trees stay undiscovered. A later slice can add explicit output directories parsed from the command, or extra roots the user pins.
 
@@ -176,7 +176,7 @@ A failed command can still produce useful files. Preserve the command's original
 | `agent-temp/run/` capture dumps | No |
 | `sessions/`, `sessions_raw/` | No |
 | `logs/` | No |
-| Database files, WAL, settings, pairing, memory, credentials | No |
+| Database files, SQLite sidecars, Postgres `pg_wal` / `pg_xlog`, settings, pairing, memory, credentials | No |
 | Everything else under config_dir | No by default |
 
 The agent writes session logs, memory, and settings while `run` is in flight. Those paths must not appear as command artifacts.
@@ -243,7 +243,7 @@ For `run_sequence`, revalidate and deduplicate merged paths at sequence completi
 | `ChatWebPanel_Agent.cpp` | Already appends bubbles from any `results[].output_path`. Add `run` (and `run_sequence` if it forwards child paths) to the `UWM_TOOL_FILE_WRITTEN` list so an open viewer reloads. Label inferred files **Files changed**. |
 | `ChatWebPanel_Media.cpp` | Same harvest for realtime delegated runs. |
 | `chat-next` | No harvest change if bubbles arrive. |
-| `tool_produces_path_artifact` | Add `"run"`. `summarize_path_output` can use `"Files changed"`. |
+| `tool_produces_path_artifact` | `"run"` and `"run_sequence"` are path-artifact tools. Summaries use `"Files changed"`. Session memory keeps `invocation_output`, `explicit`, and `process_correlated` rows. `workspace_inferred` and `ambiguous` stay on the local envelope. |
 | Journal / `surface_output_paths` | Already copy `results[].output_path`. |
 | `run_sequence` | Each shell step goes through `run::execute`. Merge child `results` onto the sequence envelope so chat sees them. Revalidate at sequence completion. |
 | Sandbox / AppContainer | Same collect after `backend.spawn`. Resolve any virtualized paths back to host paths before attach. |
@@ -336,11 +336,13 @@ Ignore bookkeeping activity when calculating quiet time. These are initial tunin
 
 ### Slice B — chat and memory
 
-1. Add `"run"` to `tool_produces_path_artifact`.
-2. Add `run` to ChatWebPanel viewer-reload.
-3. Confirm realtime `ChatWebPanel_Media.cpp` harvest.
-4. Merge `run_sequence` child results and revalidate at sequence completion.
-5. Manual check: `run` writes a `.wav` and a `.md` in the Explorer folder; filmstrip shows both; `file_read` can open the markdown; memory items appear after the turn.
+1. Add `"run"` to `tool_produces_path_artifact`. Done, with attribution filtering before persist.
+2. Add `run` to ChatWebPanel viewer-reload. Done, including `run_sequence`.
+3. Confirm realtime `ChatWebPanel_Media.cpp` harvest. Done.
+4. Merge `run_sequence` child results and revalidate at sequence completion. Done.
+5. Manual check: `run` writes a `.wav` and a `.md` in the Explorer folder; filmstrip shows both; `file_read` can open the markdown; memory items appear after the turn for invocation outputs. Workspace-inferred cwd files stay visible in chat and stay out of persistent memory.
+
+Postgres `pg_wal` / `pg_xlog` directories are excluded from harvest. AppContainer runs receive `TANIT_OUTPUT_DIR`, `TANIT_INVOCATION_ID`, and `TANIT_SESSION_ID` through the shell command prefix, and the invocation output directory is granted to the container.
 
 ### Slice C — xblox shell ledger
 

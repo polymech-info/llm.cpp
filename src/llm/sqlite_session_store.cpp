@@ -99,10 +99,14 @@ std::string summary_for(const SessionDocumentKey& key, const nlohmann::json& doc
     if (document.is_object()) {
         if (document.contains("title") && document["title"].is_string())
             summary["title"] = document["title"];
+        if (document.contains("createdAt"))
+            summary["createdAt"] = document["createdAt"];
         if (document.contains("updatedAt"))
             summary["updatedAt"] = document["updatedAt"];
         if (document.contains("updated_at"))
             summary["updated_at"] = document["updated_at"];
+        if (document.contains("entries") && document["entries"].is_array())
+            summary["entryCount"] = document["entries"].size();
     }
     return summary.dump();
 }
@@ -319,6 +323,52 @@ bool SqliteSessionStore::list_ids(SessionDocumentKind kind,
                 if (!id.empty())
                     out.push_back(id);
             }
+        }
+        if (rows.size() < query.limit)
+            break;
+        offset += rows.size();
+    }
+    return true;
+}
+
+bool SqliteSessionStore::list_transcript_meta(std::vector<nlohmann::json>& out, std::string& err)
+{
+    err.clear();
+    out.clear();
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!ensure_open(err))
+        return false;
+    std::size_t offset = 0;
+    for (;;) {
+        pm::database::QueryOptions query;
+        query.account_id = k_account_id;
+        query.vault_id = k_vault_id;
+        query.collection = collection_name(SessionDocumentKind::Transcript);
+        query.include_payload = false;
+        query.limit = 200;
+        query.offset = offset;
+        std::vector<pm::database::Record> rows;
+        const auto listed = store_->query_records(query, rows);
+        if (listed) {
+            err = listed.message;
+            return false;
+        }
+        if (rows.empty())
+            break;
+        for (const auto& row : rows) {
+            const std::string id = session_id_from_record(SessionDocumentKind::Transcript, row.meta.record_id);
+            if (id.empty())
+                continue;
+            nlohmann::json meta = nlohmann::json::object();
+            if (!row.meta.summary_json.empty()) {
+                meta = nlohmann::json::parse(row.meta.summary_json, nullptr, false);
+                if (meta.is_discarded() || !meta.is_object())
+                    meta = nlohmann::json::object();
+            }
+            meta["id"] = id;
+            if (!meta.contains("title") || !meta["title"].is_string() || meta["title"].get<std::string>().empty())
+                meta["title"] = "Chat";
+            out.push_back(std::move(meta));
         }
         if (rows.size() < query.limit)
             break;

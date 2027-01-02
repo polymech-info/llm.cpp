@@ -542,6 +542,7 @@ std::string summarize_path_output(std::string_view tool,
     else if (tool == "file_str_replace")  verb = "Edited file";
     else if (tool == "file_compose")      verb = "Composed file";
     else if (tool == "download_url")      verb = "Downloaded file";
+    else if (tool == "run" || tool == "run_sequence") verb = "Files changed";
     else                                  verb = "Written file";
     if (!content_type.empty())
         verb += " (" + std::string(content_type) + ")";
@@ -566,7 +567,9 @@ bool tool_produces_path_artifact(std::string_view name)
         || name == "image_crop"
         || name == "create_video"
         || name == "image_from_camera"
-        || name == "app_screenshot";
+        || name == "app_screenshot"
+        || name == "run"
+        || name == "run_sequence";
 }
 
 /// Session trace for a finished search_index. Items only: the index id and
@@ -940,6 +943,42 @@ nlohmann::json build_item_from_journal_path(const std::string& tool_name,
 
 } // namespace
 
+bool memory_keeps_path_result(std::string_view tool_name, const nlohmann::json& result_row)
+{
+    if (tool_name != "run" && tool_name != "run_sequence")
+        return true;
+    if (!result_row.is_object())
+        return false;
+    std::string attribution;
+    if (result_row.contains("result") && result_row["result"].is_object())
+        attribution = result_row["result"].value("attribution", std::string{});
+    return attribution == "invocation_output"
+        || attribution == "explicit"
+        || attribution == "process_correlated";
+}
+
+nlohmann::json memory_output_paths_from_envelope(std::string_view tool_name,
+                                                 const nlohmann::json& envelope)
+{
+    nlohmann::json paths = nlohmann::json::array();
+    if (!envelope.is_object() || !envelope.contains("results") || !envelope["results"].is_array())
+        return paths;
+    for (const auto& row : envelope["results"]) {
+        if (!row.is_object())
+            continue;
+        if (row.contains("ok") && row["ok"].is_boolean() && !row["ok"].get<bool>())
+            continue;
+        if (!memory_keeps_path_result(tool_name, row))
+            continue;
+        std::string path = row.value("output_path", std::string{});
+        if (path.empty())
+            path = row.value("path", std::string{});
+        if (!path.empty())
+            paths.push_back(std::move(path));
+    }
+    return paths;
+}
+
 nlohmann::json session_persist_artifacts_from_result(const std::string& session_id,
                                                      const std::string& user_prompt,
                                                      const Result& result,
@@ -1106,11 +1145,16 @@ nlohmann::json session_persist_artifacts_from_result(const std::string& session_
         // we leave content empty and let probe_file determine the MIME.
         const bool has_content_arg = (tool_name == "write_file");
         const std::string content = has_content_arg ? json_str(args, "content") : std::string{};
-        if (!env.is_object() || !env.value("ok", false) || !env.contains("results") || !env["results"].is_array())
+        const bool run_tool = tool_name == "run" || tool_name == "run_sequence";
+        if (!env.is_object() || !env.contains("results") || !env["results"].is_array())
+            continue;
+        if (!run_tool && !env.value("ok", false))
             continue;
 
         for (const auto& r : env["results"]) {
             if (!r.is_object() || !r.value("ok", false))
+                continue;
+            if (!memory_keeps_path_result(tool_name, r))
                 continue;
             std::string path = json_str(r, "output_path");
             if (path.empty()) path = json_str(r, "path");
@@ -2392,11 +2436,12 @@ nlohmann::json session_recover_from_journal(const std::string& session_id,
 
         bool ok_value = false;
         try { ok_value = entry.value("ok", false); } catch (...) {}
-        if (!ok_value)
-            continue;
 
         const std::string tool_name = entry.value("tool", std::string{});
         if (!tool_produces_path_artifact(tool_name))
+            continue;
+        const bool run_tool = tool_name == "run" || tool_name == "run_sequence";
+        if (!ok_value && !run_tool)
             continue;
 
         if (!entry.contains("output_paths") || !entry["output_paths"].is_array())

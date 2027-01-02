@@ -35,7 +35,7 @@ VR check_download_cradle(const std::string& cmd) {
         R"(|(?:iwr|irm|Invoke-WebRequest|Invoke-RestMethod)\b.*\|\s*(?:iex|Invoke-Expression)\b)",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re))
-        return {VT::Deny, "download-cradle: pipe-to-exec pattern detected"};
+        return {VT::RequireOwner, "download-cradle: pipe-to-exec pattern detected"};
     return {};
 }
 
@@ -45,7 +45,7 @@ VR check_encoded_command(const std::string& cmd) {
         R"(|base64\s.*\|\s*(?:ba)?sh\b)",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re))
-        return {VT::Deny, "encoded-command: obfuscated shell execution"};
+        return {VT::RequireOwner, "encoded-command: obfuscated shell execution"};
     return {};
 }
 
@@ -58,7 +58,7 @@ VR check_nested_shell(const std::string& cmd) {
         R"(|\b(?:pwsh|powershell)(?:\.exe)?\s+-(?:Command|c)\b)",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re))
-        return {VT::Deny, "nested-shell: shell-in-shell execution"};
+        return {VT::RequireOwner, "nested-shell: shell-in-shell execution"};
     return {};
 }
 
@@ -71,7 +71,7 @@ VR check_privilege_escalation(const std::string& cmd) {
         R"(|\bdoas\b)",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re))
-        return {VT::Deny, "privilege-escalation: attempt to gain elevated privileges"};
+        return {VT::RequireOwner, "privilege-escalation: attempt to gain elevated privileges"};
     return {};
 }
 
@@ -93,7 +93,7 @@ VR check_registry_write(const std::string& cmd) {
         R"(|\bSet-ItemProperty\s+HK[A-Z]{1,3}:)",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re))
-        return {VT::Deny, "registry-write: Windows registry modification"};
+        return {VT::RequireOwner, "registry-write: Windows registry modification"};
     return {};
 }
 
@@ -105,7 +105,7 @@ VR check_com_object_exec(const std::string& cmd) {
         R"(|\bMMC20\b)",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re))
-        return {VT::Deny, "com-object: COM-based code execution"};
+        return {VT::RequireOwner, "com-object: COM-based code execution"};
     return {};
 }
 
@@ -115,13 +115,13 @@ VR check_wmi_spawn(const std::string& cmd) {
         R"(|\bInvoke-CimMethod\b)",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re))
-        return {VT::Deny, "wmi-spawn: WMI/CIM process creation"};
+        return {VT::RequireOwner, "wmi-spawn: WMI/CIM process creation"};
     return {};
 }
 
 VR check_add_type(const std::string& cmd) {
     if (icontains(cmd, "add-type"))
-        return {VT::Deny, "add-type: runtime .NET compilation"};
+        return {VT::RequireOwner, "add-type: runtime .NET compilation"};
     return {};
 }
 
@@ -133,7 +133,7 @@ VR check_scheduled_task_create(const std::string& cmd) {
         R"(|\bat\s+\d)",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re))
-        return {VT::Deny, "scheduled-task: task/cron creation"};
+        return {VT::RequireOwner, "scheduled-task: task/cron creation"};
     return {};
 }
 
@@ -143,7 +143,7 @@ VR check_module_install(const std::string& cmd) {
         R"(|\bSave-Module\b)",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re))
-        return {VT::Deny, "module-install: PowerShell module installation"};
+        return {VT::RequireOwner, "module-install: PowerShell module installation"};
     return {};
 }
 
@@ -156,7 +156,7 @@ VR check_dynamic_invoke(const std::string& cmd) {
         R"(|&\s*\(\s*['"])",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re))
-        return {VT::Deny, "dynamic-invoke: dynamic code execution"};
+        return {VT::RequireOwner, "dynamic-invoke: dynamic code execution"};
     return {};
 }
 
@@ -167,7 +167,7 @@ VR check_download_utility(const std::string& cmd) {
         R"(|\bbitsadmin\s+/transfer\b)",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re))
-        return {VT::Deny, "download-utility: file download via system utility"};
+        return {VT::RequireOwner, "download-utility: file download via system utility"};
     return {};
 }
 
@@ -179,7 +179,7 @@ VR check_persistence_hooks(const std::string& cmd) {
         R"(|\bpostinstall\b[^\r\n;|&]*(?:curl|wget|iwr|irm|node|powershell|pwsh|bash|sh)\b)",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re))
-        return {VT::Deny, "persistence-hook: startup/package/git-hook modification"};
+        return {VT::RequireOwner, "persistence-hook: startup/package/git-hook modification"};
     return {};
 }
 
@@ -194,7 +194,7 @@ VR check_env_or_identity_exfil(const std::string& cmd) {
         R"(|\bcertutil\s+-user\s+-store\b)",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re))
-        return {VT::Deny, "identity-env-exfil: environment, identity, or certificate inventory"};
+        return {VT::RequireOwner, "identity-env-exfil: environment, identity, or certificate inventory"};
     return {};
 }
 
@@ -205,7 +205,7 @@ VR check_secret_copy_or_clipboard(const std::string& cmd) {
         R"(|\bSet-Clipboard\b[^\r\n;|&]*(?:\.env\b|API_KEY|TOKEN|SECRET))",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re))
-        return {VT::Deny, "secret-copy: copying or clipboarding secrets/profile data"};
+        return {VT::RequireOwner, "secret-copy: copying or clipboarding secrets/profile data"};
     return {};
 }
 
@@ -217,7 +217,7 @@ VR check_remote_or_url_mutation(const std::string& cmd) {
         R"(|\bpython(?:\.exe)?\s+-c\b[^\r\n]*(?:urllib|requests|http\.client)[^\r\n]*https?://)",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re))
-        return {VT::Deny, "remote-url-mutation: remote endpoint/token exposure"};
+        return {VT::RequireOwner, "remote-url-mutation: remote endpoint/token exposure"};
     return {};
 }
 
@@ -230,7 +230,7 @@ VR check_shell_script_execution(const std::string& cmd) {
         R"(|\bInvoke-Command\s+-FilePath\b)",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re))
-        return {VT::WarnStrict, "shell-script: executing an external script file"};
+        return {VT::RequireOwner, "shell-script: executing an external script file"};
     return {};
 }
 
@@ -333,7 +333,7 @@ VR check_sensitive_path_access(const std::string& cmd) {
     }();
     for (const char* const* p = k_dir_fragments; *p; ++p) {
         if (lower_cmd.find(*p) != std::string::npos)
-            return {VT::Deny,
+            return {VT::RequireOwner,
                     std::string("sensitive-path: command references protected directory: ") + *p};
     }
 
@@ -343,7 +343,7 @@ VR check_sensitive_path_access(const std::string& cmd) {
         R"(|\bauthorized_keys\b|\bknown_hosts\b)",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re_keyfile))
-        return {VT::Deny, "sensitive-path: command references SSH private key file"};
+        return {VT::RequireOwner, "sensitive-path: command references SSH private key file"};
 
     // ── 3. Join-Path with .ssh argument ──────────────────────────────────────
     // Catches:  Join-Path $HOME '.ssh'
@@ -354,7 +354,7 @@ VR check_sensitive_path_access(const std::string& cmd) {
         R"(\bJoin-Path\b[^;|&]*['"]\.ssh['"]?)",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re_joinpath_ssh))
-        return {VT::Deny, "sensitive-path: Join-Path references .ssh directory"};
+        return {VT::RequireOwner, "sensitive-path: Join-Path references .ssh directory"};
 
     // ── 4. Compress-Archive / archiving targeting the user home tree ─────────
     // Catches the full exfiltration idiom even when the actual path is hidden
@@ -369,7 +369,7 @@ VR check_sensitive_path_access(const std::string& cmd) {
         R"(|%USERPROFILE%|%APPDATA%|%HOMEDRIVE%%HOMEPATH%)\b)",
         std::regex::icase | std::regex::optimize);
     if (imatches(cmd, re_archive_home))
-        return {VT::Deny, "sensitive-path: Compress-Archive targeting user home directory tree"};
+        return {VT::RequireOwner, "sensitive-path: Compress-Archive targeting user home directory tree"};
 
     return {};
 }
@@ -415,23 +415,88 @@ static const ValidatorFn k_validators[] = {
     check_splatting,
 };
 
+int tier_rank(ValidationTier tier) {
+    switch (tier) {
+        case ValidationTier::Allow: return 0;
+        case ValidationTier::Warn: return 1;
+        case ValidationTier::WarnStrict: return 2;
+        case ValidationTier::RequireOwner: return 3;
+        case ValidationTier::Deny: return 4;
+    }
+    return 0;
+}
+
+enum class ShellKind { Auto, PowerShell, Posix, Cmd };
+
+ShellKind parse_shell_hint(const std::string& hint) {
+    std::string h = hint;
+    for (char& c : h)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (h == "powershell" || h == "pwsh")
+        return ShellKind::PowerShell;
+    if (h == "bash" || h == "sh")
+        return ShellKind::Posix;
+    if (h == "cmd")
+        return ShellKind::Cmd;
+    return ShellKind::Auto;
+}
+
+bool command_has_powershell(const std::string& command) {
+    return icontains(command, "powershell") || icontains(command, "pwsh");
+}
+
+bool command_has_posix(const std::string& command) {
+    return icontains(command, "bash ") || icontains(command, "sh -c")
+        || icontains(command, "/bin/sh") || icontains(command, "/bin/bash");
+}
+
+bool command_has_cmd(const std::string& command) {
+    return icontains(command, "cmd /c") || icontains(command, "cmd.exe");
+}
+
+bool validator_applies(ValidatorFn fn, ShellKind shell, const std::string& command) {
+    const bool nested_ps = command_has_powershell(command);
+    const bool nested_posix = command_has_posix(command);
+    const bool nested_cmd = command_has_cmd(command);
+    const bool ps = shell == ShellKind::Auto || shell == ShellKind::PowerShell || nested_ps;
+    const bool posix = shell == ShellKind::Auto || shell == ShellKind::Posix || nested_posix;
+    const bool cmd = shell == ShellKind::Auto || shell == ShellKind::Cmd || nested_cmd;
+
+    if (fn == check_encoded_command || fn == check_com_object_exec || fn == check_wmi_spawn
+        || fn == check_add_type || fn == check_module_install)
+        return ps;
+    if (fn == check_privilege_escalation)
+        return posix || ps || shell == ShellKind::Auto;
+    if (fn == check_registry_write)
+        return cmd || ps || shell == ShellKind::Auto;
+    return true;
+}
+
 } // anonymous namespace
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// Public API — validate_command
-// ═══════════════════════════════════════════════════════════════════════════════
-
 ValidationResult validate_command(const std::string& command,
-                                  const std::string& /*shell_hint*/) {
+                                  const std::string& shell_hint) {
     if (command.empty())
         return {ValidationTier::Deny, "run: command is required and non-empty"};
 
+    const ShellKind shell = parse_shell_hint(shell_hint);
+    ValidationResult best{ValidationTier::Allow, {}};
     for (const auto& fn : k_validators) {
+        if (!validator_applies(fn, shell, command))
+            continue;
         auto r = fn(command);
-        if (r.tier != ValidationTier::Allow)
-            return r;
+        if (r.tier == ValidationTier::Allow)
+            continue;
+        if (tier_rank(r.tier) > tier_rank(best.tier)) {
+            best = std::move(r);
+        } else if (r.tier == best.tier && !r.reason.empty()
+                   && best.reason.find(r.reason) == std::string::npos) {
+            if (!best.reason.empty())
+                best.reason += "; ";
+            best.reason += r.reason;
+        }
     }
-    return {ValidationTier::Allow, {}};
+    return best;
 }
 
 } // namespace media::llm::run

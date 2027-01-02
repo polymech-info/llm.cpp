@@ -102,6 +102,13 @@ int main()
     };
     std::string err;
     expect(sqlite.save(transcript_key("sess-dump"), transcript, err), "sqlite save dump transcript " + err);
+    {
+        std::vector<nlohmann::json> listed;
+        expect(sqlite.list_transcript_meta(listed, err) && listed.size() == 1
+                   && listed[0].value("id", "") == "sess-dump"
+                   && listed[0].value("title", "") == "Dump Me",
+               "sqlite list transcript meta from summary " + err);
+    }
     const fs::path dump_dir = root / "dump";
     expect(sqlite.dump_session("sess-dump", dump_dir, err), "sqlite dump session " + err);
     expect(fs::exists(dump_dir / "sess-dump" / "transcript.json"), "sqlite dump wrote transcript.json");

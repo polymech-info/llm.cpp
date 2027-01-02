@@ -3,6 +3,7 @@
 #include "fs/default_exclude.hpp"
 #include "fs/fs_guard.hpp"
 #include "fs/path_sanitizer.hpp"
+#include "string/string_utils.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -43,13 +44,6 @@ std::atomic<std::uint64_t> g_anon_seq{1};
 std::atomic<std::size_t> g_history_capacity{k_default_history_capacity};
 std::atomic<std::size_t> g_snapshot_cap{k_default_snapshot_cap};
 
-std::string lower_ascii(std::string s)
-{
-    for (char& c : s)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
-
 std::string sanitize_component(std::string value, std::string_view fallback)
 {
     std::string out;
@@ -73,7 +67,7 @@ std::string path_key(const fs::path& p)
 {
     auto key = media::path::path_to_generic_utf8(p);
 #if defined(_WIN32)
-    return lower_ascii(std::move(key));
+    return media::strutil::lower_ascii(std::move(key));
 #else
     return key;
 #endif
@@ -127,55 +121,50 @@ bool roots_overlap(const fs::path& a, const fs::path& b)
 
 bool is_temp_name(const fs::path& p)
 {
-    const std::string name = lower_ascii(media::path::path_to_utf8(p.filename()));
-    if (name.size() >= 4) {
-        const auto ext = name.substr(name.size() - 4);
-        if (ext == ".tmp" || ext == ".swp")
-            return true;
-    }
-    if (name.size() >= 5 && name.substr(name.size() - 5) == ".temp")
+    const std::string name = media::path::path_to_utf8(p.filename());
+    const std::string ext = media::strutil::path_ext_lower(name);
+    if (ext == ".tmp" || ext == ".swp" || ext == ".temp")
         return true;
-    if (name.rfind("~$", 0) == 0)
-        return true;
-    return false;
-}
-
-bool ends_with(const std::string& name, std::string_view suffix)
-{
-    return name.size() >= suffix.size()
-        && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
+    return media::strutil::starts_with_ascii_ci(name, "~$");
 }
 
 bool is_database_name(const fs::path& p)
 {
-    const std::string name = lower_ascii(media::path::path_to_utf8(p.filename()));
-    return ends_with(name, ".db")
-        || ends_with(name, ".sqlite")
-        || ends_with(name, ".sqlite3")
-        || ends_with(name, ".db-wal")
-        || ends_with(name, ".db-shm")
-        || ends_with(name, ".db-journal")
-        || ends_with(name, ".sqlite-wal")
-        || ends_with(name, ".sqlite-shm")
-        || ends_with(name, ".sqlite-journal")
-        || ends_with(name, ".sqlite3-wal")
-        || ends_with(name, ".sqlite3-shm")
-        || ends_with(name, ".sqlite3-journal");
+    const std::string ext = media::strutil::path_ext_lower(media::path::path_to_utf8(p.filename()));
+    return ext == ".db"
+        || ext == ".sqlite"
+        || ext == ".sqlite3"
+        || ext == ".db-wal"
+        || ext == ".db-shm"
+        || ext == ".db-journal"
+        || ext == ".sqlite-wal"
+        || ext == ".sqlite-shm"
+        || ext == ".sqlite-journal"
+        || ext == ".sqlite3-wal"
+        || ext == ".sqlite3-shm"
+        || ext == ".sqlite3-journal";
 }
 
 bool is_capture_dump_name(const fs::path& p)
 {
     const std::string name = media::path::path_to_utf8(p.filename());
-    if (name.rfind("run-", 0) != 0)
+    if (!media::strutil::starts_with_ascii_ci(name, "run-"))
         return false;
     return name.find(".stdout.txt") != std::string::npos
         || name.find(".stderr.txt") != std::string::npos;
 }
 
+bool is_database_runtime_dir(const fs::path& part)
+{
+    const std::string name = media::path::path_to_utf8(part);
+    return media::strutil::equals_ascii_ci(name, "pg_wal")
+        || media::strutil::equals_ascii_ci(name, "pg_xlog");
+}
+
 bool has_excluded_component(const fs::path& path)
 {
     for (const auto& part : path) {
-        if (media::exclude::is_default_excluded(part))
+        if (media::exclude::is_default_excluded(part) || is_database_runtime_dir(part))
             return true;
     }
     return false;
@@ -210,15 +199,17 @@ bool config_excluded_entirely(const fs::path& config_dir, const fs::path& path)
     const auto first = rel.begin();
     if (first == rel.end())
         return false;
-    const std::string head = lower_ascii(media::path::path_to_utf8(*first));
-    if (head == "logs" || head == "sessions" || head == "sessions_raw" || head == "models"
-        || head == "downloads")
+    const std::string head = media::path::path_to_utf8(*first);
+    if (media::strutil::equals_ascii_ci(head, "logs")
+        || media::strutil::equals_ascii_ci(head, "sessions")
+        || media::strutil::equals_ascii_ci(head, "sessions_raw")
+        || media::strutil::equals_ascii_ci(head, "models")
+        || media::strutil::equals_ascii_ci(head, "downloads"))
         return true;
     auto it = first;
     ++it;
-    if (head == "agent-temp" && it != rel.end()) {
-        const std::string second = lower_ascii(media::path::path_to_utf8(*it));
-        if (second == "run")
+    if (media::strutil::equals_ascii_ci(head, "agent-temp") && it != rel.end()) {
+        if (media::strutil::equals_ascii_ci(media::path::path_to_utf8(*it), "run"))
             return true;
     }
     return false;
@@ -1252,12 +1243,12 @@ void attach_run_artifacts(nlohmann::json& envelope, const ArtifactHarvest& harve
     for (const auto& row : results) {
         const auto path = row.value("output_path", row.value("path", std::string{}));
         if (!path.empty())
-            existing.insert(lower_ascii(path));
+            existing.insert(media::strutil::lower_ascii(path));
     }
 
     for (const auto& file : harvest.files) {
         const std::string path = media::path::path_to_generic_utf8(file.path);
-        if (!existing.insert(lower_ascii(path)).second)
+        if (!existing.insert(media::strutil::lower_ascii(path)).second)
             continue;
         const char* root = "cwd";
         if (file.root == ArtifactRoot::Kind::ConfigDir)

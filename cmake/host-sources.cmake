@@ -29,6 +29,10 @@ function(pm_llm_sources group out_var)
       "${_s}/tools/browser_use/Tool_BrowserUse.cpp"
       "${_s}/tools/browser_use/browser_use_compact.cpp"
       "${_s}/tools/browser_use/browser_use_inject.cpp"
+      "${_s}/filter/filter.cpp"
+      "${_s}/filter/filter_normalize.cpp"
+      "${_s}/filter/filter_match.cpp"
+      "${_s}/filter/filter_authorize.cpp"
       "${_s}/tools/browser_use/browser_use_page_model.cpp"
       "${_s}/tools/computer_use/Tool_ComputerUse.cpp")
   elseif(group STREQUAL "hf")
@@ -189,11 +193,18 @@ function(pm_llm_sources group out_var)
       "${_s}/tools/run/RunTool.cpp"
       "${_s}/tools/run/run_capture.cpp"
       "${_s}/tools/run/run_artifacts.cpp"
-      "${_s}/tools/run/RunValidators.cpp")
+      "${_s}/tools/run/RunValidators.cpp"
+      "${_s}/filter/filter.cpp"
+      "${_s}/filter/filter_normalize.cpp"
+      "${_s}/filter/filter_match.cpp"
+      "${_s}/filter/filter_authorize.cpp")
   elseif(group STREQUAL "chrome")
     set(_files
       "${_s}/tools/browser_use/browser_use_compact.cpp"
       "${_s}/tools/browser_use/browser_use_inject.cpp"
+      "${_s}/filter/filter.cpp"
+      "${_s}/filter/filter_normalize.cpp"
+      "${_s}/filter/filter_match.cpp"
       "${_s}/tools/browser_use/browser_use_page_model.cpp"
       "${_s}/agent_retrieval.cpp")
   elseif(group STREQUAL "security")
@@ -264,6 +275,11 @@ function(pm_llm_sources group out_var)
       "${_s}/tools/run/run_capture.cpp"
       "${_s}/tools/run/run_artifacts.cpp"
       "${_s}/tools/run/RunValidators.cpp"
+      "${_s}/filter/filter.cpp"
+      "${_s}/filter/filter_normalize.cpp"
+      "${_s}/filter/filter_match.cpp"
+      "${_s}/filter/filter_authorize.cpp"
+      "${_s}/tools/browser_use/browser_use_inject.cpp"
       "${_s}/tools/computer_use/Tool_ComputerUse.cpp"
       "${_s}/tools/browser_use/Tool_BrowserUse.cpp"
       "${_s}/tools/app_command/Tool_AppCommand.cpp"

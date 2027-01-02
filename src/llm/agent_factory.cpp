@@ -21,6 +21,8 @@
 #include "llm/path_tool_catalog.hpp"
 #include "llm/path_tool_executor.hpp"
 #include "llm/tools/run/RunTool.hpp"
+#include "llm/filter/filter.hpp"
+#include "llm/filter/filter_authorize.hpp"
 #include "llm/tools/network/NetworkTools.hpp"
 #include "llm/agent_tool_provider.hpp"
 #if defined(FEATURE_SECURITY_AGENT) && FEATURE_SECURITY_AGENT
@@ -1801,32 +1803,76 @@ Result Agent::run(const Turn&             turn,
     constexpr int k_max_consecutive_sec_denials = 2;
     int consecutive_sec_denials = 0;
     std::unordered_set<std::string> tool_call_signatures_this_turn;
-#if defined(FEATURE_BROWSER) && FEATURE_BROWSER
-    bool browser_tools_seen_this_turn = false;
+    media::llm::filter::FilterSessionState filter_session;
+    media::llm::filter::rebuild_session_from_json(filter_session, working.seed_chat_messages);
+    media::llm::filter::rebuild_session_from_json(filter_session, working.memory_state);
+    const auto prev_filter_options = media::llm::filter::snapshot_filter_options();
+    const bool prev_factory_finalizes = media::llm::filter::factory_finalizes_results();
+    media::llm::filter::replace_active_filter_options(working.filter);
+    media::llm::filter::set_factory_finalizes_results(true);
+    struct RestoreActiveFilter {
+        media::llm::filter::FilterOptions prev;
+        bool prev_finalizes = false;
+        ~RestoreActiveFilter()
+        {
+            media::llm::filter::replace_active_filter_options(std::move(prev));
+            media::llm::filter::set_factory_finalizes_results(prev_finalizes);
+        }
+    } restore_active_filter{prev_filter_options, prev_factory_finalizes};
+    media::llm::filter::AuthorizeContext filter_auth;
+    filter_auth.options = working.filter;
+    filter_auth.session = &filter_session;
+    filter_auth.consent_ui = working.consent_ui;
+    filter_auth.yolo = working.tool_consent_auto_allow
+        || working.consent_ui == "auto-allow";
+    filter_auth.ai_consent_review = provider.ai_consent_review;
 
     const auto abort_prompt_injection = [&](std::string reason) -> Result {
         if (reason.empty())
-            reason = "Prompt injection detected in browser content.";
-        logger::warn("[browser-use] abort turn: " + reason);
+            reason = "Injected content was already driving execution after quarantine.";
+        logger::warn("[filter] abort turn: " + reason);
         res.ok = false;
-        res.error = "Turn aborted: " + reason
-            + " Page content is untrusted; shell/download instructions from the page were blocked.";
+        res.error = "Turn stopped: " + reason
+            + " Page, MCP, file, and skill text is not a command source.";
         res.transcript["error"] = res.error;
         res.transcript["prompt_injection_abort"] = true;
+        res.transcript["filter_abort"] = true;
         (void)detail::emit(prepared.cb, Event{Event::Error, res.error, "", nlohmann::json()});
         finish_features();
         return res;
     };
 
-    const auto note_browser_injection_from_envelope = [&](const nlohmann::json& env) {
-        if (!media::llm::browser_use::envelope_flags_prompt_injection(env))
-            return;
-        working.browser_prompt_injection_abort = true;
-        working.browser_prompt_injection_reason = env.value(
-            "prompt_injection_reason",
-            env.value("error", std::string{"prompt injection detected in browser content"}));
+    const auto finalize_published_result = [&](std::string_view tool_name,
+                                               std::string_view source_id,
+                                               nlohmann::json& envelope,
+                                               std::string& envelope_str)
+        -> media::llm::filter::FinalizedToolResult {
+        auto finalized = media::llm::filter::finalize_tool_result(
+            tool_name, envelope, source_id, filter_auth);
+        envelope = finalized.envelope;
+        envelope_str = detail::safe_json_dump(envelope);
+        if (media::llm::filter::envelope_flags_quarantine(envelope)) {
+            working.browser_prompt_injection_reason = media::llm::filter::json_text(
+                envelope, "filter_reason",
+                media::llm::filter::json_text(
+                    envelope, "prompt_injection_reason",
+                    "untrusted content quarantined"));
+        }
+        return finalized;
     };
-#endif
+
+    const auto filter_deny_envelope = [](const std::string& tool_name,
+                                         const media::llm::filter::FilterVerdict& v) {
+        return nlohmann::json{
+            {"ok", false},
+            {"error", "Blocked: " + (v.reason.empty() ? tool_name : v.reason)},
+            {"security_denied", true},
+            {"filter_denied", v.action == media::llm::filter::FilterAction::Deny},
+            {"require_owner", v.require_owner},
+            {"filter_kind", v.kind},
+            {"filter_action", media::llm::filter::filter_action_token(v.action)},
+        };
+    };
 
     for (int iter = 0; iter < max_iter; ++iter) {
         if (interrupted()) {
@@ -1837,10 +1883,8 @@ Result Agent::run(const Turn&             turn,
             finish_features();
             return res;
         }
-#if defined(FEATURE_BROWSER) && FEATURE_BROWSER
-        if (working.browser_prompt_injection_abort)
+        if (filter_session.compromised || working.browser_prompt_injection_abort)
             return abort_prompt_injection(working.browser_prompt_injection_reason);
-#endif
         ++res.iterations;
 
 #if defined(FEATURE_BROWSER) && FEATURE_BROWSER
@@ -2237,6 +2281,70 @@ Result Agent::run(const Turn&             turn,
                 par_sec_decisions.push_back(std::move(par_d));
             }
 #endif
+            std::vector<media::llm::filter::FilterVerdict> par_filter;
+            std::vector<std::unique_ptr<media::llm::filter::OwnerApprovalLease>> par_owner_leases;
+            par_filter.reserve(par_inputs.size());
+            for (const auto& in : par_inputs) {
+                media::llm::filter::FilterVerdict v;
+                if (in.args_valid) {
+                    media::llm::filter::ToolCallView view;
+                    view.name = in.name;
+                    view.args = in.args;
+                    view.cwd = working.folder_hint;
+                    view.device = "local";
+                    v = media::llm::filter::authorize_tool_call(view, filter_auth);
+                    if (v.require_owner && v.action == media::llm::filter::FilterAction::Allow
+                        && in.args.contains("command") && in.args["command"].is_string()) {
+                        par_owner_leases.push_back(
+                            std::make_unique<media::llm::filter::OwnerApprovalLease>(
+                                in.args["command"].get<std::string>()));
+                    }
+                }
+                par_filter.push_back(std::move(v));
+            }
+
+            bool par_abort = false;
+            std::string par_abort_reason;
+            for (const auto& v : par_filter) {
+                if (v.abort_turn || v.action == media::llm::filter::FilterAction::Abort) {
+                    par_abort = true;
+                    if (par_abort_reason.empty())
+                        par_abort_reason = v.reason;
+                }
+            }
+            if (par_abort) {
+                working.browser_prompt_injection_abort = true;
+                working.browser_prompt_injection_reason = par_abort_reason;
+                for (std::size_t i = 0; i < par_inputs.size(); ++i) {
+                    nlohmann::json err_env = filter_deny_envelope(
+                        par_inputs[i].name,
+                        i < par_filter.size() ? par_filter[i]
+                                              : media::llm::filter::FilterVerdict{});
+                    if (!(par_filter[i].abort_turn
+                          || par_filter[i].action == media::llm::filter::FilterAction::Abort
+                          || par_filter[i].action == media::llm::filter::FilterAction::Deny)) {
+                        err_env = nlohmann::json{
+                            {"ok", false},
+                            {"error", "Blocked: turn aborted before this call ran"},
+                            {"filter_denied", true},
+                            {"filter_action", "abort"},
+                        };
+                    }
+                    std::string err_str;
+                    (void)finalize_published_result(
+                        par_inputs[i].name, par_inputs[i].id, err_env, err_str);
+                    (void)detail::emit(prepared.cb,
+                                       Event{Event::ToolResult, "", par_inputs[i].name,
+                                             nlohmann::json{{"id", par_inputs[i].id},
+                                                            {"envelope", err_env}}});
+                    messages.push_back({"tool", err_str, par_inputs[i].id, nlohmann::json()});
+                    res.transcript["messages"].push_back(
+                        {{"role", "tool"},
+                         {"tool_call_id", par_inputs[i].id},
+                         {"content", err_env}});
+                }
+                return abort_prompt_injection(par_abort_reason);
+            }
 
             std::vector<std::future<ParCallResult>> par_futures;
             par_futures.reserve(par_inputs.size());
@@ -2299,6 +2407,22 @@ Result Agent::run(const Turn&             turn,
                         continue;
                     }
                 }
+                if (i < par_filter.size()
+                    && (par_filter[i].action == media::llm::filter::FilterAction::Deny
+                        || par_filter[i].action == media::llm::filter::FilterAction::Abort
+                        || par_filter[i].abort_turn)) {
+                    ++consecutive_sec_denials;
+                    ParCallResult r;
+                    r.index = par_inputs[i].index;
+                    r.id = par_inputs[i].id;
+                    r.name = par_inputs[i].name;
+                    r.args_valid = true;
+                    r.tool_result_envelope = filter_deny_envelope(r.name, par_filter[i]);
+                    r.envelope_str = detail::safe_json_dump(r.tool_result_envelope);
+                    par_futures.push_back(std::async(std::launch::deferred,
+                        [r2 = std::move(r)]() mutable -> ParCallResult { return r2; }));
+                    continue;
+                }
 #if defined(FEATURE_SECURITY_AGENT) && FEATURE_SECURITY_AGENT
                 // Security check (already resolved in main thread above).
                 // Placeholder decisions (args_valid=false or run tool) have kind=Allow
@@ -2333,6 +2457,7 @@ Result Agent::run(const Turn&             turn,
                     [&par_inputs, i, &prepared, &working,
                      task_id = working.task_id,
                      folder_hint = working.folder_hint,
+                     filter_opt = working.filter,
                      cancel_signal = working.cancel_signal,
                      cancel_check = working.cancel_check]() -> ParCallResult {
                         // Path base is thread_local. Without this, a parallel
@@ -2350,6 +2475,15 @@ Result Agent::run(const Turn&             turn,
                                     media::llm::path::clear_agent_path_base();
                             }
                         } path_base(folder_hint);
+                        struct WorkerFilterBind {
+                            WorkerFilterBind(media::llm::filter::FilterOptions opt) {
+                                media::llm::filter::replace_active_filter_options(std::move(opt));
+                                media::llm::filter::set_factory_finalizes_results(true);
+                            }
+                            ~WorkerFilterBind() {
+                                media::llm::filter::clear_active_filter_options();
+                            }
+                        } filter_bind(filter_opt);
                         ToolTaskContextGuard task_context(task_id);
                         std::unique_ptr<media::cli::ScopedIgnoreGlobalCancel>
                             ignore_unrelated_global;
@@ -2414,7 +2548,9 @@ Result Agent::run(const Turn&             turn,
                     // unwinds without aborting unrelated concurrent runs.
                     (void)interrupted();
                 }
-                const auto r = fut.get();
+                auto r = fut.get();
+                const auto finalized = finalize_published_result(
+                    r.name, r.id, r.tool_result_envelope, r.envelope_str);
                 (void)detail::emit(prepared.cb,
                                    Event{Event::ToolResult, "", r.name,
                                          nlohmann::json{{"id",          r.id},
@@ -2429,7 +2565,11 @@ Result Agent::run(const Turn&             turn,
                     try { ok_value = r.tool_result_envelope.value("ok", false); } catch (...) {}
                     je["ok"] = ok_value;
                     try {
-                        if (r.tool_result_envelope.contains("results")
+                        if (r.name == "run" || r.name == "run_sequence") {
+                            nlohmann::json paths = memory_output_paths_from_envelope(
+                                r.name, r.tool_result_envelope);
+                            if (!paths.empty()) je["output_paths"] = std::move(paths);
+                        } else if (r.tool_result_envelope.contains("results")
                                 && r.tool_result_envelope["results"].is_array()) {
                             nlohmann::json paths = nlohmann::json::array();
                             for (const auto& rr : r.tool_result_envelope["results"]) {
@@ -2453,6 +2593,8 @@ Result Agent::run(const Turn&             turn,
                     {{"role",         "tool"},
                      {"tool_call_id", r.id},
                      {"content",      r.tool_result_envelope}});
+                if (finalized.abort_turn)
+                    return abort_prompt_injection(finalized.abort_reason);
             }
 
             // Abort if the parallel batch pushed us over the deny threshold.
@@ -2570,44 +2712,18 @@ Result Agent::run(const Turn&             turn,
                                Event{Event::ToolCall, "", tc.name,
                                      nlohmann::json{{"id", tc.id}, {"arguments", args}}});
 
-#if defined(FEATURE_BROWSER) && FEATURE_BROWSER
-            // After hostile page content, block shell follow-through. Ordinary
-            // `run`/download tasks are unaffected unless the command itself
-            // matches exfil / pipe-to-shell / download-and-run shapes.
-            if ((tc.name == "run" || tc.name == "run_sequence")
-                && (browser_tools_seen_this_turn
-                    || working.browser_prompt_injection_abort)) {
-                std::string cmd;
-                try {
-                    if (args.contains("command") && args["command"].is_string())
-                        cmd = args["command"].get<std::string>();
-                    else if (args.contains("commands") && args["commands"].is_array()) {
-                        for (const auto& c : args["commands"]) {
-                            if (c.is_string()) {
-                                if (!cmd.empty()) cmd.push_back('\n');
-                                cmd += c.get<std::string>();
-                            } else if (c.is_object() && c.contains("command")
-                                       && c["command"].is_string()) {
-                                if (!cmd.empty()) cmd.push_back('\n');
-                                cmd += c["command"].get<std::string>();
-                            }
-                        }
-                    }
-                } catch (...) {
-                }
-                if (auto hit = media::llm::browser_use::detect_injection_followthrough_command(cmd)) {
+            std::vector<std::unique_ptr<media::llm::filter::OwnerApprovalLease>> owner_leases;
+            {
+                media::llm::filter::ToolCallView view;
+                view.name = tc.name;
+                view.args = args;
+                view.cwd = working.folder_hint;
+                view.device = "local";
+                const auto verdict = media::llm::filter::authorize_tool_call(view, filter_auth);
+                if (verdict.abort_turn || verdict.action == media::llm::filter::FilterAction::Abort) {
                     working.browser_prompt_injection_abort = true;
-                    working.browser_prompt_injection_reason = hit->reason;
-                    nlohmann::json err_env{
-                        {"ok", false},
-                        {"error",
-                         "Blocked: shell command looks like prompt-injection follow-through ("
-                             + hit->kind + "). " + hit->reason},
-                        {"prompt_injection_detected", true},
-                        {"prompt_injection_kind", hit->kind},
-                        {"prompt_injection_reason", hit->reason},
-                        {"security_denied", true},
-                    };
+                    working.browser_prompt_injection_reason = verdict.reason;
+                    auto err_env = filter_deny_envelope(tc.name, verdict);
                     envelope_str = detail::safe_json_dump(err_env);
                     (void)detail::emit(prepared.cb,
                                        Event{Event::ToolResult, "", tc.name,
@@ -2616,10 +2732,48 @@ Result Agent::run(const Turn&             turn,
                     res.transcript["messages"].push_back({{"role", "tool"},
                                                           {"tool_call_id", tc.id},
                                                           {"content", err_env}});
-                    return abort_prompt_injection(hit->reason);
+                    return abort_prompt_injection(verdict.reason);
+                }
+                if (verdict.action == media::llm::filter::FilterAction::Deny) {
+                    ++consecutive_sec_denials;
+                    auto err_env = filter_deny_envelope(tc.name, verdict);
+                    envelope_str = detail::safe_json_dump(err_env);
+                    (void)detail::emit(prepared.cb,
+                                       Event{Event::ToolResult, "", tc.name,
+                                             nlohmann::json{{"id", tc.id}, {"envelope", err_env}}});
+                    messages.push_back({"tool", envelope_str, tc.id, nlohmann::json()});
+                    res.transcript["messages"].push_back({{"role", "tool"},
+                                                          {"tool_call_id", tc.id},
+                                                          {"content", err_env}});
+                    if (consecutive_sec_denials >= k_max_consecutive_sec_denials) {
+                        res.ok = false;
+                        res.error = "Turn aborted: repeated security policy violations. "
+                                    "Review security settings if this was unintentional.";
+                        res.transcript["error"] = res.error;
+                        (void)detail::emit(prepared.cb,
+                                           Event{Event::Error, res.error, "", nlohmann::json()});
+                        finish_features();
+                        return res;
+                    }
+                    continue;
+                }
+                if (verdict.require_owner
+                    && verdict.action == media::llm::filter::FilterAction::Allow) {
+                    if (args.contains("command") && args["command"].is_string())
+                        owner_leases.push_back(std::make_unique<media::llm::filter::OwnerApprovalLease>(
+                            args["command"].get<std::string>()));
+                    if (args.contains("steps") && args["steps"].is_array()) {
+                        for (const auto& step : args["steps"]) {
+                            if (step.is_object() && step.contains("command")
+                                && step["command"].is_string()) {
+                                owner_leases.push_back(
+                                    std::make_unique<media::llm::filter::OwnerApprovalLease>(
+                                        step["command"].get<std::string>()));
+                            }
+                        }
+                    }
                 }
             }
-#endif
 
             {
                 const std::string canon = canonical_tool_name(tc.name);
@@ -2929,6 +3083,12 @@ Result Agent::run(const Turn&             turn,
                 tool_result_envelope   = std::move(er.envelope);
             }
 
+            const auto tool_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t_tool).count();
+
+            const auto finalized = finalize_published_result(
+                tc.name, tc.id, tool_result_envelope, envelope_str);
+
             // A successful tool dispatch resets the consecutive-deny counter.
             // This lets a session that had one exploratory denial continue
             // normally; the counter only aborts on a run of back-to-back denials.
@@ -2937,9 +3097,18 @@ Result Agent::run(const Turn&             turn,
                 try { tool_ok = tool_result_envelope.value("ok", false); } catch (...) {}
                 if (tool_ok) consecutive_sec_denials = 0;
             }
-
-            const auto tool_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - t_tool).count();
+            if (finalized.abort_turn) {
+                (void)detail::emit(prepared.cb,
+                                   Event{Event::ToolResult, "", tc.name,
+                                         nlohmann::json{{"id",          tc.id},
+                                                        {"envelope",    tool_result_envelope},
+                                                        {"duration_ms", tool_ms}}});
+                messages.push_back({"tool", envelope_str, tc.id, nlohmann::json()});
+                res.transcript["messages"].push_back({{"role",         "tool"},
+                                                      {"tool_call_id", tc.id},
+                                                      {"content",      tool_result_envelope}});
+                return abort_prompt_injection(finalized.abort_reason);
+            }
 
             (void)detail::emit(prepared.cb,
                                Event{Event::ToolResult, "", tc.name,
@@ -2963,7 +3132,11 @@ Result Agent::run(const Turn&             turn,
                 // Surface produced paths so a recovery pass can detect / promote
                 // them into session items even when the patch never landed.
                 try {
-                    if (tool_result_envelope.contains("results") && tool_result_envelope["results"].is_array()) {
+                    if (tc.name == "run" || tc.name == "run_sequence") {
+                        nlohmann::json paths = memory_output_paths_from_envelope(
+                            tc.name, tool_result_envelope);
+                        if (!paths.empty()) je["output_paths"] = std::move(paths);
+                    } else if (tool_result_envelope.contains("results") && tool_result_envelope["results"].is_array()) {
                         nlohmann::json paths = nlohmann::json::array();
                         for (const auto& r : tool_result_envelope["results"]) {
                             if (!r.is_object()) continue;
@@ -2998,14 +3171,6 @@ Result Agent::run(const Turn&             turn,
                                                   {"tool_call_id", tc.id},
                                                   {"content",      tool_result_envelope}});
 
-#if defined(FEATURE_BROWSER) && FEATURE_BROWSER
-            if (media::llm::browser_use::is_browser_use_tool(tc.name)) {
-                browser_tools_seen_this_turn = true;
-                note_browser_injection_from_envelope(tool_result_envelope);
-                if (working.browser_prompt_injection_abort)
-                    return abort_prompt_injection(working.browser_prompt_injection_reason);
-            }
-#endif
         } // end serial for
         } // end else (serial dispatch)
 

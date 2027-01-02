@@ -3,6 +3,7 @@
 // Bodies pasted verbatim from the pre-split path_tool_executor.cpp — see
 // `git log src/llm/path_tool_executor.cpp` for prior history.
 #include "llm/tools/fs/FsTools.hpp"
+#include "llm/filter/filter.hpp"
 
 #include "fs/path_sanitizer.hpp"
 #include "core/settings_store.hpp"
@@ -1324,7 +1325,22 @@ ExecuteResult do_file_read_path(const nlohmann::json& args) {
         r.result["markdown"] = true;
     std::vector<PerFileResult> one;
     one.push_back(std::move(r));
-    return build_envelope("file_read", std::move(one));
+    ExecuteResult env = build_envelope("file_read", std::move(one));
+    const auto opt = media::llm::filter::snapshot_filter_options();
+    if (auto hit = media::llm::filter::scan_envelope(
+            env.envelope, media::llm::filter::FilterChannel::FileRead,
+            media::llm::filter::FilterTrust::Mixed, opt)) {
+        if (media::llm::filter::factory_finalizes_results()
+            && hit->action == media::llm::filter::FilterAction::RequireOwner) {
+            media::llm::filter::stamp_filter_pending_owner(env.envelope, *hit);
+        } else {
+            media::llm::filter::apply_filter_guard(env.envelope, *hit, opt);
+            env.ok = false;
+            env.error = media::llm::filter::json_text(
+                env.envelope, "error", "file_read: untrusted content withheld");
+        }
+    }
+    return env;
 }
 
 ExecuteResult do_write_file(const nlohmann::json& args) {

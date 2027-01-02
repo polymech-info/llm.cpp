@@ -33,3 +33,6 @@
 40	5188	8204604462130240	pm-database/CMakeFiles/pm-database-lib.dir/src/memory_backend.cpp.obj	2f8585f564e63f83
 5189	5293	8204604513604031	pm-database/pm-database-lib.lib	23666f07313b0d2b
 5293	5516	8204604514628796	pm-llm-session-store-test.exe	c5b80a665445d2bb
+14	4450	8205924159319151	CMakeFiles/pm-llm-session-store-test.dir/C_/Users/zx/Desktop/pixlwiz/pixlwiz/packages/llm.cpp/src/llm/sqlite_session_store.cpp.obj	797b5c5ce067a871
+8	4452	8205924159253327	CMakeFiles/pm-llm-session-store-test.dir/session_document_store_test.cpp.obj	d2948ef5d4eafa5f
+4453	4755	8205924203691321	pm-llm-session-store-test.exe	c5b80a665445d2bb
