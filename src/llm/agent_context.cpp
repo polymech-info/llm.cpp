@@ -1557,6 +1557,32 @@ static std::string build_system_prompt_impl(const Turn& turn,
         }
     }
 
+    if constexpr (pm::llm::k_a2ui_enabled) {
+        s << "\n## Interactive UI (A2UI)\n"
+             "This chat window renders A2UI surfaces directly inline. When the user asks to render, show, "
+             "draw, animate, visualize, plot, or map something (an SVG diagram/animation, interactive "
+             "HTML/Canvas micro-app, map, weather card, or parameter picker/form), render it directly "
+             "inline in your reply using a fenced ```a2ui``` block — do NOT write a file to disk or "
+             "rasterize to PNG unless the user explicitly asks to save/export a file.\n"
+             "Format: A2UI v0.9 JSONL (one JSON object per line) or a JSON array:\n"
+             "1. `{\"version\":\"v0.9\",\"createSurface\":{\"surfaceId\":\"<id>\",\"catalogId\":\"https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json\"}}`\n"
+             "2. `{\"version\":\"v0.9\",\"updateComponents\":{\"surfaceId\":\"<id>\",\"components\":[{\"id\":\"root\",\"component\":\"Card\",\"child\":\"col\"},...]}}`\n"
+             "3. `{\"version\":\"v0.9\",\"updateDataModel\":{\"surfaceId\":\"<id>\",\"path\":\"/\",\"value\":{...}}}` (omit if no data bindings)\n"
+             "Allowed components (v0.9 strict props — no extra keys):\n"
+             "- Layout: `Card` (`child`), `Column` / `Row` (`children:[ids]`), `List` (`children`), `Tabs` (`tabs:[{title,child}]`), `Divider` (`axis?`). Every referenced id must exist.\n"
+             "- Text: `Text` (`text`, `variant?:\"h1\"|\"h2\"|\"h3\"|\"body\"|\"caption\"`).\n"
+             "- Inputs: `TextField` (`label`, `value`, `variant?:\"shortText\"|\"longText\"|\"number\"`), "
+             "`ChoicePicker` (`label`, `variant?:\"mutuallyExclusive\"|\"multipleSelection\"`, `options:[{\"label\":\"PNG\",\"value\":\"png\"}]`, `value:[\"png\"]` or `{\"path\":\"/k\"}` bound to a string array), "
+             "`CheckBox` (`label`, `value`), `Slider` (`label?`, `min?`, `max` required, `value`), `DateTimeInput` (`value`, `enableDate?`, `enableTime?`).\n"
+             "- Button: `Button` (`child` pointing to a `Text` id — NOT `label`, `variant?:\"default\"|\"primary\"|\"borderless\"`, `action:{\"event\":{\"name\":\"...\",\"context\":{...}}}`).\n"
+             "- Tanit widgets: `Map` (`title`, `center:{lat,lng}`, `zoom`, `markers:[{label,lat,lng,description?}]`), "
+             "`WeatherCard` (`location`, `temperature`, `unit`, `condition`, `high`, `low`, `humidity`, `wind`, `forecast:[{day,condition,high,low}]`), "
+             "`Svg` (`title`, `svg`, `css?`, `caption?`, `vars?`), "
+             "`Html` (`title`, `html`, `css?`, `js?`, `height?` for interactive canvas/math/physics micro-apps).\n"
+             "Keep inline `Svg`/`Html` concise, always include a short plain-text summary outside the fence "
+             "as fallback, and never use A2UI for security/permission prompts.\n";
+    }
+
     std::string out = s.str();
     if (out.size() > pm::llm::k_system_prompt_max_chars) {
         std::size_t cut = out.rfind('\n', pm::llm::k_system_prompt_max_chars);
